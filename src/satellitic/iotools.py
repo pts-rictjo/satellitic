@@ -19,6 +19,8 @@ from sgp4.conveniences import jday_datetime
 import numpy as np
 from datetime import datetime
 import struct
+import json
+import os
 from .constants import celestial_types, bUseJax
 
 TYPE_PLANET     = celestial_types['Planet']
@@ -128,12 +130,21 @@ class TrajectoryManager:
     FLAG_DYN  = 1 << 4
 
     def __init__(self, filename, particle_types=None, dt_frame=1.0,
-                 version=2, flags=None, dynamic=False):
+                 version=2, flags=None, dynamic=False,
+                 particle_names=None, metadata=None):
         import pickle as pwrite
         self.pwrite_    = pwrite
 
         self.filename_ = filename
         self.f = open(filename, "wb")
+
+        # Sidecar metadata is deliberately kept outside the binary trajectory.
+        # Names can be supplied explicitly or captured by write_cdp().
+        self.particle_names = (
+            None if particle_names is None else [str(x) for x in particle_names]
+        )
+        self.metadata = dict(metadata or {})
+        self._metadata_written = False
 
         self.version = version
         self.dt_frame = dt_frame
@@ -149,6 +160,7 @@ class TrajectoryManager:
             self.f.write(struct.pack("iid", self.N, 0, dt_frame))
 
             pt = np.asarray(particle_types, dtype=np.uint8)
+            self._initial_particle_types = pt.copy()
             self.f.write(pt.tobytes())
 
         else:
@@ -179,6 +191,7 @@ class TrajectoryManager:
 
             if not dynamic and particle_types is not None:
                 pt = np.asarray(particle_types, dtype=np.uint8)
+                self._initial_particle_types = pt.copy()
                 self.f.write(pt.tobytes())
 
     def open_for_read(self):
@@ -202,7 +215,7 @@ class TrajectoryManager:
         elif magic == self.MAGIC_VX:
 
             self.version, self.flags, self.N, self.Nt, self.dt_frame = struct.unpack(
-                "iiiid", self.f.read(20)
+                "iiiid", self.f.read(24)
             )
 
             if not (self.flags & self.FLAG_DYN):
@@ -365,7 +378,92 @@ for i in range(Nmc):
 
         self.N_steps_written += 1
 
+    def _metadata_filename(self):
+        """Return the JSON sidecar path corresponding to this trajectory."""
+        root, _ = os.path.splitext(self.filename_)
+        return root + ".meta.json"
+
+    def _capture_particle_metadata(self, run_system):
+        """Capture stable particle names/types from the existing run system."""
+        try:
+            phase = run_system.phase_state()
+        except Exception:
+            return
+
+        # Starsystem.phase_state() returns r, v, m, types, names.
+        if isinstance(phase, (tuple, list)) and len(phase) >= 5:
+            phase_types, phase_names = phase[3], phase[4]
+            if self.particle_names is None and phase_names is not None:
+                self.particle_names = [str(x) for x in np.asarray(phase_names).tolist()]
+            if phase_types is not None:
+                self._phase_particle_types = np.asarray(phase_types, dtype=np.uint8).tolist()
+
+    def _write_metadata(self):
+        """Write compact, human-readable metadata without touching the TRJ file."""
+        type_names = {int(value): str(key) for key, value in celestial_types.items()}
+        particle_types = getattr(self, "particle_types", None)
+        # The static type vector is also available as the constructor argument;
+        # keep a copy for the sidecar (the TRJ header remains authoritative).
+        if particle_types is None:
+            particle_types = getattr(self, "_initial_particle_types", None)
+        if particle_types is None:
+            particle_types = getattr(self, "_phase_particle_types", None)
+
+        if particle_types is not None:
+            particle_types = [int(x) for x in np.asarray(particle_types).tolist()]
+
+        n_particles = self.N if self.N >= 0 else None
+        particles = None
+        if n_particles is not None and (self.particle_names is not None or particle_types is not None):
+            particles = []
+            for i in range(n_particles):
+                item = {"index": i}
+                if self.particle_names is not None and i < len(self.particle_names):
+                    item["id"] = self.particle_names[i]
+                if particle_types is not None and i < len(particle_types):
+                    type_id = particle_types[i]
+                    item["type_id"] = type_id
+                    item["type"] = type_names.get(type_id, "unknown")
+                particles.append(item)
+
+        flag_names = []
+        for bit, name in (
+            (self.FLAG_POS, "positions"), (self.FLAG_VEL, "velocities"),
+            (self.FLAG_MASS, "masses"), (self.FLAG_TYPE, "per_frame_types"),
+            (self.FLAG_DYN, "dynamic_particles"),
+        ):
+            if self.flags & bit:
+                flag_names.append(name)
+
+        document = {
+            "metadata_schema_version": 1,
+            "trajectory_file": os.path.basename(self.filename_),
+            "format": "TRJ1" if self.version == 1 else "TRJX",
+            "format_version": int(self.version),
+            "flags": flag_names,
+            "particle_count": n_particles,
+            "frame_count": int(self.N_steps_written),
+            "dt_frame_seconds": float(self.dt_frame),
+            "dynamic": bool(self.flags & self.FLAG_DYN),
+            # These are intentionally explicit unknowns until the simulator's
+            # coordinate convention and epoch are formally supplied.
+            "coordinate_frame": "unspecified_simulation_frame",
+            "position_unit": "unspecified",
+            "start_time_utc": None,
+            "particles": particles,
+        }
+        document.update(self.metadata)
+
+        path = self._metadata_filename()
+        tmp_path = path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(document, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp_path, path)
+        self._metadata_written = True
+
     def write_cdp( self, run_system ) :
+        self._capture_particle_metadata(run_system)
         # Output some celestial dynamics parameters
         # and initial state
         # Needs a read/load function later...
@@ -403,6 +501,7 @@ for i in range(Nmc):
             ))
 
         self.f.close()
+        self._write_metadata()
 
     # --------------------------------------------------
     # READ
@@ -745,3 +844,4 @@ if __name__ == "__main__":
     if True :
         download_tle_data()
         collate_tle_data()
+
