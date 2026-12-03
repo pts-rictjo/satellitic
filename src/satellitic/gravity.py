@@ -288,12 +288,11 @@ def accel_total(r, m, params, config):
         )
         return a.at[params.satellite_indices].add(a_local)
 
-    a = jax.lax.cond(
-        config.has_satellites and config.use_collisions ,
-        sat_branch,
-        lambda a: a,
-        a
-    )
+    # ``config`` is static for this jitted function.  A Python guard avoids
+    # tracing accel_hashgrid with an empty satellite index array in ordinary
+    # planet-only simulations (the old lax.cond traced that invalid branch).
+    if config.has_satellites and config.use_collisions:
+        a = sat_branch(a)
 
     # -------------------------
     # J2 perturbation
