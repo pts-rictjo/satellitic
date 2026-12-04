@@ -55,8 +55,15 @@ def _jsonable(value):
     return repr(value)
 
 
-def _set_simulation_frame(run_system, domain=None):
-    """Translate the initial state so the most massive particle is at rest at 0."""
+def _set_simulation_frame(run_system, domain=None, coordinate_frame="barycentric"):
+    """Apply a fixed Galilean frame transformation.
+
+    ``barycentric`` reproduces the old jax_chunked_simulator convention:
+    leave positions unchanged and subtract the mass-weighted system velocity.
+    ``most_massive`` translates the most massive particle to the origin and
+    subtracts its velocity. ``inertial`` leaves both positions and velocities
+    unchanged.
+    """
     r, v, m, types, names = run_system.phase_state()
     r = np.asarray(r, dtype=np.float64)
     v = np.asarray(v, dtype=np.float64)
@@ -74,9 +81,27 @@ def _set_simulation_frame(run_system, domain=None):
     if not np.all(np.isfinite(m)) or np.any(m < 0):
         raise ValueError("Particle masses must be finite and non-negative")
 
-    i0 = int(np.argmax(m))
-    r0 = r[i0].copy()
-    v0 = v[i0].copy()
+    mode = str(coordinate_frame).lower()
+    if mode == "barycentric":
+        total_mass = float(np.sum(m))
+        if total_mass <= 0.0:
+            raise ValueError("A barycentric frame requires positive total mass")
+        i0 = -1
+        name0 = "system_barycentre"
+        r0 = np.zeros(3, dtype=np.float64)
+        v0 = np.sum(m[:, None] * v, axis=0) / total_mass
+    elif mode == "most_massive":
+        i0 = int(np.argmax(m))
+        name0 = str(names[i0])
+        r0 = r[i0].copy()
+        v0 = v[i0].copy()
+    elif mode == "inertial":
+        i0 = -1
+        name0 = "inertial_origin"
+        r0 = np.zeros(3, dtype=np.float64)
+        v0 = np.zeros(3, dtype=np.float64)
+    else:
+        raise ValueError("coordinate_frame must be 'barycentric', 'most_massive', or 'inertial'")
 
     # Fixed Galilean transformation at t=0; axes remain inertial.
     run_system.r_ = r - r0
@@ -105,7 +130,7 @@ def _set_simulation_frame(run_system, domain=None):
 
     return SimulationFrame(
         origin_particle_index=i0,
-        origin_particle_name=str(names[i0]),
+        origin_particle_name=name0,
         origin_position_m=r0.tolist(),
         origin_velocity_m_s=v0.tolist(),
         domain_shape=shape,
@@ -233,6 +258,7 @@ def main_simulator(
     bVerbose=True,
     bDebug=False,
     return_details=False,
+    coordinate_frame="barycentric",
 ):
     """
     Build a system, establish its initial inertial frame, and propagate it.
@@ -250,7 +276,10 @@ def main_simulator(
 
     Returns the final SimState by default, matching jax_chunked_simulator.
     Set return_details=True to return a dictionary containing the state and
-    the ledger/frame/build metadata.
+    the ledger/frame/build metadata. The default coordinate_frame='barycentric'
+    reproduces the old chunked simulator's final COM-velocity correction and
+    leaves the initial position coordinates unchanged. Use 'most_massive' for
+    the alternative central-object frame or 'inertial' for no transformation.
     """
     import jax.numpy as jnp
 
@@ -293,7 +322,9 @@ def main_simulator(
     physical_constants = built.legacy_system_constants
 
     # Establish the requested coordinate frame before building JAX parameters.
-    frame = _set_simulation_frame(run_system, domain=domain)
+    frame = _set_simulation_frame(
+        run_system, domain=domain, coordinate_frame=coordinate_frame
+    )
 
     ledger = _build_ledger(run_system, rp, jnp)
     base = build_params(run_system)

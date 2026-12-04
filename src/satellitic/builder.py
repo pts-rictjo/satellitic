@@ -261,7 +261,10 @@ def _resolve_initial_conditions(
             distance = float(np.linalg.norm(r))
             if distance <= 0 or not math.isfinite(distance):
                 raise ValueError(f"Cannot generate orbit for {name!r}: zero parent-relative distance")
-            mu = G * (constants[name]["mass_kg"] + constants[parent]["mass_kg"])
+            # Match the legacy Starsystem.guess_initial_velocities() convention:
+            # use the parent's gravitational parameter only (not the two-body
+            # sum). This is required for reproducible legacy five-field inputs.
+            mu = G * constants[parent]["mass_kg"]
             normal = _as_vector(state[name].get("orbital_pole", [0, 0, 1]), f"{name}.orbital_pole")
             normal_norm = np.linalg.norm(normal)
             if normal_norm == 0:
