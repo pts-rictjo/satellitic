@@ -829,7 +829,7 @@ class DynamicParams(NamedTuple):
     satellite_parent: jnp.ndarray
     has_satellites: bool
 
-    # Planets (J2)
+    # Parent gravity-field data. ``planet_J2`` remains the legacy scalar view.
     planet_indices: jnp.ndarray
     planet_J2: jnp.ndarray
     planet_R: jnp.ndarray
@@ -846,6 +846,11 @@ class DynamicParams(NamedTuple):
 
     # Time
     dt: float
+
+    # General zonal field.  Defaults preserve older positional/keyword
+    # DynamicParams construction; the gravity kernel falls back to J2/+Z.
+    planet_Jn: jnp.ndarray | None = None       # (parent, n=2..Nmax)
+    planet_Jn_axis: jnp.ndarray | None = None  # (parent, 3), inertial frame
 
 
 class SimStateNN(NamedTuple):
@@ -947,63 +952,91 @@ def build_run_system_ledger( run_system , run_parameters , constants = constants
 
 
 def build_params(run_system, bUseJax=bUseJax ):
-    if bUseJax :
+    """Build JAX-friendly arrays for the N-body and satellite gravity models.
+
+    ``planet_Jn[p, n-2]`` stores the *unnormalised* zonal coefficient J_n
+    for satellite parent p (column 0 is J2, column 1 is J3, etc.).  This uses
+    the potential convention documented in ``builder._resolve_body_constants``;
+    it must not be populated with fully-normalised Cbar_n0 coefficients without
+    first converting them.  Missing degrees are zero-padded across parents.
+
+    ``planet_Jn_axis`` contains each parent's unit symmetry axis in the fixed
+    simulation inertial frame.  This makes the force law rotationally general,
+    but does not yet propagate body attitude or spin-axis precession.
+    """
+    if bUseJax:
         import jax.numpy as xp
-    else :
+    else:
         import numpy as xp
-    """
-    Create a jax friendly structure for parameters
-    """
+
     ledger = run_system.ledger
-    G = ledger.constants('G')
+    flat_constants = ledger.constants()
+    G = flat_constants['G']
 
     idx_massive, idx_light = ledger.get_mass_partition()
     Nm = len(idx_massive)
-    if Nm > 5e4 :
-        print ('WARNING: Needs barnes-hut like treatment of masses')
-    if Nm > 1e6 :
-        print ('WARNING: Needs Fast Multipole Method (FMM) treatment of massives' )
-        print ('WARNING: Needs aggregate effect field for light masses')
+    if Nm > 5e4:
+        print('WARNING: Needs barnes-hut like treatment of massives')
+    if Nm > 1e6:
+        print('WARNING: Needs Fast Multipole Method (FMM) treatment of massives')
+        print('WARNING: Needs aggregate effect field for light masses')
 
     idx_massive = xp.asarray(idx_massive, dtype=xp.int32)
-    idx_light   = xp.asarray(idx_light,   dtype=xp.int32)
+    idx_light = xp.asarray(idx_light, dtype=xp.int32)
 
-    # ---- Build flat satellite structure ----
-    satellite_indices  = []
-    satellite_parent   = []
-    planet_indices     = []
-    planet_J2          = []
-    planet_R           = []
-    planet_MU          = []
+    satellite_indices = []
+    satellite_parent = []
+    planet_indices = []
+    planet_R = []
+    planet_MU = []
+    planet_axes = []
+    harmonic_maps = []
 
     for name, idx_planet, idx_satellites in ledger.satellites_objects:
-
         planet_indices.append(idx_planet)
+        planet_R.append(flat_constants.get(name + '-R', 0.0))
+        planet_MU.append(flat_constants.get(name + '-MU', 0.0))
+        planet_axes.append(flat_constants.get(name + '-spin_axis', [0.0, 0.0, 1.0]))
 
-        planet_J2.append(ledger.constants(name + '-J2'))
-        planet_R.append( ledger.constants(name + '-R'))
-        planet_MU.append(ledger.constants(name + '-MU'))
+        # Legacy systems may only provide ``Body-J2``.  Treat that as J2 and
+        # set all higher degrees to zero; the new builder supplies the mapping.
+        harmonics = flat_constants.get(
+            name + '-zonal_harmonics',
+            {2: flat_constants.get(name + '-J2', 0.0)},
+        )
+        harmonic_maps.append({int(n): float(value) for n, value in harmonics.items()})
 
+        parent_slot = len(planet_indices) - 1
         for sidx in idx_satellites:
             satellite_indices.append(sidx)
-            satellite_parent.append(len(planet_indices)-1)
+            satellite_parent.append(parent_slot)
+
+    max_degree = max(
+        [max(harmonics.keys(), default=2) for harmonics in harmonic_maps] or [2]
+    )
+    # A row contains J2..Jmax.  Sparse or absent degrees are explicitly zero.
+    planet_Jn_host = [
+        [harmonics.get(degree, 0.0) for degree in range(2, max_degree + 1)]
+        for harmonics in harmonic_maps
+    ]
+    planet_Jn_host = xp.asarray(planet_Jn_host, dtype=float).reshape((len(harmonic_maps), max_degree - 1))
+    planet_axes_host = xp.asarray(planet_axes, dtype=float).reshape((len(planet_axes), 3))
+    planet_J2 = planet_Jn_host[:, 0] if len(harmonic_maps) else xp.asarray([], dtype=float)
 
     params = {
-        "G" : xp.asarray( G),
+        "G": xp.asarray(G),
         "Number of Massive": xp.asarray(Nm),
-        
         "idx_massive": idx_massive,
-        "idx_light":   idx_light,
-
+        "idx_light": idx_light,
         "satellite_indices": xp.asarray(satellite_indices, dtype=xp.int32),
-        "satellite_parent":  xp.asarray(satellite_parent,  dtype=xp.int32),
-
+        "satellite_parent": xp.asarray(satellite_parent, dtype=xp.int32),
         "planet_indices": xp.asarray(planet_indices, dtype=xp.int32),
-        "planet_J2": xp.asarray(planet_J2) ,
-        "planet_R":  xp.asarray(planet_R ) ,
-        "planet_MU": xp.asarray(planet_MU) ,
+        "planet_J2": planet_J2,
+        "planet_R": xp.asarray(planet_R, dtype=float),
+        "planet_MU": xp.asarray(planet_MU, dtype=float),
+        "planet_Jn": planet_Jn_host,
+        "planet_Jn_axis": planet_axes_host,
     }
-
     return params
 
 

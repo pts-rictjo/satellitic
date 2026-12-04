@@ -103,6 +103,67 @@ def energy(r, v, m):
     return KE + PE, KE, PE
 """
 
+def accel_zonal_harmonics_np(r, params):
+    """NumPy reference implementation of the unnormalised J_n force model.
+
+    This mirrors gravity.accel_zonal_harmonics(): ordinary Legendre P_n,
+    unnormalised J_n coefficients, reference radius in metres, mu in m^3/s^2,
+    and a fixed inertial-frame unit symmetry axis. It is retained for the
+    non-JAX/legacy simulation functions and as an independent implementation.
+    """
+    satellite_indices = np.asarray(params.get("satellite_indices", []), dtype=int)
+    out = np.zeros_like(r)
+    if satellite_indices.size == 0:
+        return out
+
+    satellite_parent = np.asarray(params["satellite_parent"], dtype=int)
+    planet_indices = np.asarray(params["planet_indices"], dtype=int)
+    planet_R = np.asarray(params["planet_R"], dtype=float)
+    planet_MU = np.asarray(params["planet_MU"], dtype=float)
+    planet_Jn = params.get("planet_Jn")
+    if planet_Jn is None:
+        planet_Jn = np.asarray(params["planet_J2"], dtype=float)[:, None]
+    else:
+        planet_Jn = np.asarray(planet_Jn, dtype=float)
+    planet_axis = params.get("planet_Jn_axis")
+    if planet_axis is None:
+        planet_axis = np.broadcast_to([0.0, 0.0, 1.0], (len(planet_R), 3))
+    planet_axis = np.asarray(planet_axis, dtype=float)
+
+    rel = r[satellite_indices] - r[planet_indices][satellite_parent]
+    r2 = np.sum(rel * rel, axis=1)
+    valid = r2 > 0.0
+    radius = np.sqrt(np.where(valid, r2, 1.0))
+    r_hat = rel / radius[:, None]
+    axis = planet_axis[satellite_parent]
+    axis_norm = np.linalg.norm(axis, axis=1)
+    axis = axis / np.maximum(axis_norm[:, None], np.finfo(float).tiny)
+    u = np.clip(np.sum(r_hat * axis, axis=1), -1.0, 1.0)
+
+    coeff = planet_Jn[satellite_parent]
+    R = planet_R[satellite_parent]
+    mu = planet_MU[satellite_parent]
+    a_rel = np.zeros_like(rel)
+    p_nm2 = np.ones_like(u)
+    dp_nm2 = np.zeros_like(u)
+    p_nm1 = u.copy()
+    dp_nm1 = np.ones_like(u)
+    max_degree = planet_Jn.shape[1] + 1
+    for degree in range(2, max_degree + 1):
+        p_n = ((2 * degree - 1) * u * p_nm1 - (degree - 1) * p_nm2) / degree
+        dp_n = ((2 * degree - 1) * (p_nm1 + u * dp_nm1) - (degree - 1) * dp_nm2) / degree
+        radial_factor = mu * coeff[:, degree - 2] * R**degree / radius**(degree + 2)
+        a_rel += radial_factor[:, None] * (
+            (degree + 1) * p_n[:, None] * r_hat
+            - dp_n[:, None] * (axis - u[:, None] * r_hat)
+        )
+        p_nm2, p_nm1 = p_nm1, p_n
+        dp_nm2, dp_nm1 = dp_nm1, dp_n
+
+    out[satellite_indices] += np.where(valid[:, None], a_rel, 0.0)
+    return out
+
+
 def forceElasticCollision ( separation , Rdim , a=1 , p=6, eps=0.01 ) :
 	"""
 	toy model for relatively hard collision potential with numerical smoothening
@@ -114,6 +175,8 @@ def forceElasticCollision ( separation , Rdim , a=1 , p=6, eps=0.01 ) :
 	return(F)
 
 if bUseJax :
+
+    from .gravity import accel_zonal_harmonics
 
     @jax.jit
     def accel(r, m, params):
@@ -173,36 +236,8 @@ if bUseJax :
         # PI TODO CONCAT
         a = a.at[idx_light].set(aL)
 
-        # -------------------------
-        # Vectorized J2
-        # -------------------------
-        if satellite_indices.size > 0:
-
-            r_planets = r[planet_indices]                     # (P,3)
-            r_sats    = r[satellite_indices]                  # (Nsat,3)
-
-            r_parent = r_planets[satellite_parent]            # broadcast
-            r_rel    = r_sats - r_parent
-
-            x, y, z = r_rel[:,0], r_rel[:,1], r_rel[:,2]
-            r2 = x*x + y*y + z*z
-            r5 = r2 * r2 * xp.sqrt(r2)
-
-            J2p = planet_J2[satellite_parent]
-            Rp  = planet_R[satellite_parent]
-            MUp = planet_MU[satellite_parent]
-
-            factor = 1.5 * J2p * MUp * Rp**2 / r5
-            z2_r2 = (z*z)/r2
-
-            ax = factor * x * (5*z2_r2 - 1)
-            ay = factor * y * (5*z2_r2 - 1)
-            az = factor * z * (5*z2_r2 - 3)
-
-            a_j2 = xp.stack([ax, ay, az], axis=1)
-            #
-            # PI TODO CONCAT
-            a = a.at[satellite_indices].add(a_j2)
+        # Shared arbitrary-axis zonal field (J2 and optional higher Jn).
+        a = a + accel_zonal_harmonics(r, params)
 
         return a
 
@@ -324,41 +359,9 @@ def accel_np(r, m, params, out=None ):
     aL = -G * tmp.sum(axis=1)
     a[idx_light] = aL
 
-    # -------------------------
-    # Vectorized J2
-    # -------------------------
-    if satellite_indices.size > 0:
-
-        r_planets = r[planet_indices]             # (P,3)
-        r_sats    = r[satellite_indices]          # (Nsat,3)
-
-        r_parent = r_planets[satellite_parent]    # (Nsat,3)
-        r_rel    = r_sats - r_parent              # (Nsat,3)
-
-        x = r_rel[:, 0]
-        y = r_rel[:, 1]
-        z = r_rel[:, 2]
-
-        r2 = x*x + y*y + z*z
-        r  = np.sqrt(r2)
-
-        inv_r = 1.0 / np.sqrt(r2)
-        inv_r5 = inv_r * inv_r * inv_r * inv_r * inv_r
-
-        J2p = planet_J2[satellite_parent]
-        Rp  = planet_R [satellite_parent]
-        MUp = planet_MU[satellite_parent]
-
-        factor = 1.5 * J2p * MUp * Rp**2 * inv_r5
-        z2_r2 = (z*z) * inv_r * inv_r
-
-        ax = factor * x * (5*z2_r2 - 1)
-        ay = factor * y * (5*z2_r2 - 1)
-        az = factor * z * (5*z2_r2 - 3)
-
-        a[satellite_indices, 0] += ax
-        a[satellite_indices, 1] += ay
-        a[satellite_indices, 2] += az
+    # Same general zonal model as the JAX path; keep NumPy available as a
+    # reference implementation and for legacy non-JAX runs.
+    a += accel_zonal_harmonics_np(r, params)
 
     if out is None :
         return a

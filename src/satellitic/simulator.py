@@ -561,6 +561,8 @@ def jax_chunked_simulator(
         planet_J2=jnp.array(base["planet_J2"]),
         planet_R=jnp.array(base["planet_R"]),
         planet_MU=jnp.array(base["planet_MU"]),
+        planet_Jn=jnp.array(base["planet_Jn"]),
+        planet_Jn_axis=jnp.array(base["planet_Jn_axis"]),
 
         restitution=run_parameters.get("restitution", 1.0),
         radii=jnp.ones(len(r)),  # or real radii

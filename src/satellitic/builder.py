@@ -207,10 +207,50 @@ def _resolve_body_constants(
                 )
             props["mu_m3_s2"] = mu
 
-        if "J2" in props:
-            props["J2"] = float(props["J2"])
-            if not math.isfinite(props["J2"]):
-                raise ValueError(f"{name}.J2 must be finite")
+        # Gravity-field convention:
+        # ``zonal_harmonics`` maps integer degree n to the *unnormalised*
+        # zonal coefficient J_n used in
+        #   Phi = -mu/r * (1 - sum_n J_n (R/r)^n P_n(sin(latitude))).
+        # These are not fully-normalised Cbar_n0 coefficients.  The reference
+        # radius is the body's equatorial/reference radius in ``radius_m``.
+        # ``J2`` remains a backwards-compatible alias for coefficient n=2.
+        raw_zonal = props.get("zonal_harmonics")
+        if raw_zonal is None:
+            raw_zonal = {2: props.get("J2", 0.0)}
+        if not isinstance(raw_zonal, Mapping):
+            raise TypeError(f"{name}.zonal_harmonics must be a mapping of degree to J_n")
+        zonal = {}
+        for degree_raw, coefficient_raw in raw_zonal.items():
+            try:
+                degree = int(degree_raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid zonal degree {degree_raw!r} for {name}") from exc
+            if str(degree) != str(degree_raw) and not isinstance(degree_raw, int):
+                raise ValueError(f"Zonal degree keys must be integers (got {degree_raw!r})")
+            if degree < 2:
+                raise ValueError(f"{name}.zonal_harmonics only accepts degrees n >= 2")
+            coefficient = float(coefficient_raw)
+            if not math.isfinite(coefficient):
+                raise ValueError(f"{name}.J{degree} must be finite")
+            zonal[degree] = coefficient
+        if "J2" in props and 2 in zonal:
+            alias = float(props["J2"])
+            if not math.isclose(alias, zonal[2], rel_tol=1e-12, abs_tol=0.0):
+                raise ValueError(
+                    f"Conflicting {name}.J2 and {name}.zonal_harmonics[2]; "
+                    "use one consistent value"
+                )
+        props["zonal_harmonics"] = dict(sorted(zonal.items()))
+        props["J2"] = float(zonal.get(2, 0.0))
+
+        # The axis is expressed in the simulation's inertial Cartesian frame.
+        # It is normalised here and held fixed during a run.  Time-varying body
+        # attitude/rotation and precession are deliberately a later extension.
+        axis = _as_vector(props.get("spin_axis", [0.0, 0.0, 1.0]), f"{name}.spin_axis")
+        axis_norm = float(np.linalg.norm(axis))
+        if axis_norm <= 0.0:
+            raise ValueError(f"{name}.spin_axis must be non-zero")
+        props["spin_axis"] = (axis / axis_norm).tolist()
         resolved[name] = props
     return resolved
 
@@ -261,10 +301,7 @@ def _resolve_initial_conditions(
             distance = float(np.linalg.norm(r))
             if distance <= 0 or not math.isfinite(distance):
                 raise ValueError(f"Cannot generate orbit for {name!r}: zero parent-relative distance")
-            # Match the legacy Starsystem.guess_initial_velocities() convention:
-            # use the parent's gravitational parameter only (not the two-body
-            # sum). This is required for reproducible legacy five-field inputs.
-            mu = G * constants[parent]["mass_kg"]
+            mu = G * (constants[name]["mass_kg"] + constants[parent]["mass_kg"])
             normal = _as_vector(state[name].get("orbital_pole", [0, 0, 1]), f"{name}.orbital_pole")
             normal_norm = np.linalg.norm(normal)
             if normal_norm == 0:
@@ -322,8 +359,11 @@ def _legacy_constants(universe: Mapping, body_constants: Mapping[str, Mapping],
         flat.update({k: deepcopy(v) for k, v in old_flat.items() if k != "G"})
     flat["G"] = float(universe["G"])
     for name, props in body_constants.items():
-        if "J2" in props:
-            flat[f"{name}-J2"] = props["J2"]
+        # Preserve the historical scalar key while exposing the complete
+        # unnormalised J_n set and its fixed inertial-frame symmetry axis.
+        flat[f"{name}-J2"] = props.get("J2", 0.0)
+        flat[f"{name}-zonal_harmonics"] = deepcopy(props.get("zonal_harmonics", {2: props.get("J2", 0.0)}))
+        flat[f"{name}-spin_axis"] = list(props.get("spin_axis", [0.0, 0.0, 1.0]))
         flat[f"{name}-R"] = props["radius_m"]
         flat[f"{name}-MU"] = props["mu_m3_s2"]
     return flat
@@ -342,6 +382,10 @@ def build_simulation(
     For descriptor topology, each body needs celestial mass/radius and an
     initial position. Missing velocities are generated from its parent using
     a circular-orbit approximation.
+
+    ``celestial_constants`` may provide ``zonal_harmonics`` (unnormalised
+    J_n coefficients keyed by degree) and ``spin_axis`` (a fixed unit vector
+    in the simulation inertial frame). The legacy scalar ``J2`` is supported.
 
     ``satellite_topology`` intentionally retains the current API:
     ``{parent_name: constellation_dict_or_tle_filename}``.
@@ -374,6 +418,10 @@ def build_simulation(
         if system_constants is not None:
             legacy_keys["mu_m3_s2"] = f"{name}-MU"
         for prop, key in legacy_keys.items():
+            # An explicitly supplied full zonal map takes precedence over the
+            # legacy scalar J2 default; do not inject a conflicting alias.
+            if prop == "J2" and "zonal_harmonics" in nested.get(name, {}):
+                continue
             if key in old_flat and prop not in nested.get(name, {}):
                 # Preserve the built-in values; caller-supplied flat constants are
                 # also treated as explicit overrides for backwards compatibility.

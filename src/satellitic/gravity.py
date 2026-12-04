@@ -20,6 +20,115 @@ import jax.numpy as jnp
 xp=jnp
 bUseJax = True
 
+
+def _gravity_parameter(params, name):
+    """Read a gravity parameter from either a dict or a NamedTuple.
+
+    The simulator has historically exposed both parameter containers.  This
+    small adapter keeps the public ``accel``/``jaxcel`` entry points compatible.
+    """
+    if isinstance(params, dict):
+        return params[name]
+    return getattr(params, name)
+
+
+@jax.jit
+def accel_zonal_harmonics(r, params):
+    """Return the parent-centred zonal-harmonic acceleration on satellites.
+
+    Coefficient convention (important): ``planet_Jn[:, n-2]`` contains the
+    *unnormalised* J_n in
+
+        Phi = -mu/r * [1 - sum_n J_n (R/r)^n P_n(u)],
+
+    where u = dot(r_hat, k), P_n is the ordinary (not normalised) Legendre
+    polynomial, R is the reference/equatorial radius, and mu is the parent's
+    gravitational parameter in m^3/s^2.  Do not pass fully-normalised Cbar_n0
+    coefficients directly; convert them to this convention first.
+
+    ``planet_Jn_axis`` gives the unit symmetry axis k in the simulation's
+    inertial Cartesian frame.  The axis is fixed during a run: body rotation,
+    attitude evolution and spin-axis precession are not modelled here.
+
+    This is currently a one-way perturbation applied to the satellite only;
+    the parent receives no equal-and-opposite multipole reaction acceleration.
+    That is appropriate for lightweight artificial satellites around a massive
+    parent, but is not a momentum-conserving extended-body N-body model.
+
+    The Legendre polynomials and their derivatives are evaluated together by
+    recurrence.  This avoids spherical-coordinate singularities and avoids the
+    derivative formula containing division by (1-u**2), which is ill-conditioned
+    on the symmetry axis.  Missing degrees are zero-padded by build_params.
+    """
+    satellite_indices = _gravity_parameter(params, "satellite_indices")
+    if satellite_indices.size == 0:
+        return jnp.zeros_like(r)
+
+    satellite_parent = _gravity_parameter(params, "satellite_parent")
+    planet_indices = _gravity_parameter(params, "planet_indices")
+    planet_R = _gravity_parameter(params, "planet_R")
+    planet_MU = _gravity_parameter(params, "planet_MU")
+
+    # Backwards compatibility for callers constructing old parameter objects
+    # manually: old planet_J2 means J2 only, with the historical +Z axis.
+    try:
+        planet_Jn = _gravity_parameter(params, "planet_Jn")
+        planet_axis = _gravity_parameter(params, "planet_Jn_axis")
+    except (AttributeError, KeyError):
+        planet_Jn = None
+        planet_axis = None
+    if planet_Jn is None or planet_axis is None:
+        planet_J2 = _gravity_parameter(params, "planet_J2")
+        planet_Jn = planet_J2[:, None]
+        planet_axis = jnp.broadcast_to(
+            jnp.asarray([0.0, 0.0, 1.0], dtype=r.dtype),
+            (planet_J2.shape[0], 3),
+        )
+
+    parent_r = r[planet_indices][satellite_parent]
+    rel = r[satellite_indices] - parent_r
+    r2 = jnp.sum(rel * rel, axis=1)
+    valid = r2 > 0.0
+    radius = jnp.sqrt(jnp.where(valid, r2, 1.0))
+    r_hat = rel / radius[:, None]
+
+    axis = planet_axis[satellite_parent]
+    axis_norm = jnp.linalg.norm(axis, axis=1)
+    axis = axis / jnp.maximum(axis_norm[:, None], jnp.finfo(r.dtype).tiny)
+    u = jnp.sum(r_hat * axis, axis=1)
+    u = jnp.clip(u, -1.0, 1.0)
+
+    coeff = planet_Jn[satellite_parent]
+    R = planet_R[satellite_parent]
+    mu = planet_MU[satellite_parent]
+    acceleration = jnp.zeros_like(rel)
+
+    # P_0, P_1 and their derivatives with respect to u.
+    p_nm2 = jnp.ones_like(u)
+    dp_nm2 = jnp.zeros_like(u)
+    p_nm1 = u
+    dp_nm1 = jnp.ones_like(u)
+
+    # Shape is static at trace time; unrolling this short loop gives JAX a
+    # compact, predictable kernel for the configured maximum harmonic degree.
+    max_degree = planet_Jn.shape[1] + 1
+    for degree in range(2, max_degree + 1):
+        p_n = ((2 * degree - 1) * u * p_nm1 - (degree - 1) * p_nm2) / degree
+        dp_n = ((2 * degree - 1) * (p_nm1 + u * dp_nm1) - (degree - 1) * dp_nm2) / degree
+
+        Jn = coeff[:, degree - 2]
+        radial_factor = mu * Jn * (R ** degree) / (radius ** (degree + 2))
+        contribution = radial_factor[:, None] * (
+            (degree + 1) * p_n[:, None] * r_hat
+            - dp_n[:, None] * (axis - u[:, None] * r_hat)
+        )
+        acceleration = acceleration + contribution
+        p_nm2, p_nm1 = p_nm1, p_n
+        dp_nm2, dp_nm1 = dp_nm1, dp_n
+
+    acceleration = jnp.where(valid[:, None], acceleration, 0.0)
+    return jnp.zeros_like(r).at[satellite_indices].add(acceleration)
+
 @jax.jit
 def jaxcel(r, m, params):
 
@@ -27,14 +136,6 @@ def jaxcel(r, m, params):
 
     idx_massive = params.idx_massive
     idx_light   = params.idx_light
-
-    satellite_indices = params.satellite_indices
-    satellite_parent  = params.satellite_parent
-
-    planet_indices = params.planet_indices
-    planet_J2 = params.planet_J2
-    planet_R  = params.planet_R
-    planet_MU = params.planet_MU
 
     a = jnp.zeros_like(r)
 
@@ -76,38 +177,8 @@ def jaxcel(r, m, params):
 
     a = a.at[idx_light].set(aL)
 
-    # -------------------------
-    # J2 perturbation
-    # -------------------------
-
-    if satellite_indices.size > 0:
-
-        r_planets = r[planet_indices]
-        r_sats = r[satellite_indices]
-
-        r_parent = r_planets[satellite_parent]
-
-        r_rel = r_sats - r_parent
-
-        x,y,z = r_rel[:,0], r_rel[:,1], r_rel[:,2]
-
-        r2 = x*x + y*y + z*z
-        r5 = r2 * r2 * jnp.sqrt(r2)
-
-        J2p = planet_J2[satellite_parent]
-        Rp  = planet_R[satellite_parent]
-        MUp = planet_MU[satellite_parent]
-
-        factor = 1.5 * J2p * MUp * Rp**2 / r5
-        z2_r2 = (z*z)/r2
-
-        ax = factor * x * (5*z2_r2 - 1)
-        ay = factor * y * (5*z2_r2 - 1)
-        az = factor * z * (5*z2_r2 - 3)
-
-        a_j2 = jnp.stack([ax,ay,az],axis=1)
-
-        a = a.at[satellite_indices].add(a_j2)
+    # General zonal gravity (J2 is degree 2; higher degrees are optional).
+    a = a + accel_zonal_harmonics(r, params)
 
     return a
 
@@ -120,14 +191,6 @@ def accel(r, m, params):
     idx_massive = params["idx_massive"]
     idx_light   = params["idx_light"]
 
-    satellite_indices = params["satellite_indices"]
-    satellite_parent  = params["satellite_parent"]
-
-    planet_indices = params["planet_indices"]
-    planet_J2 = params["planet_J2"]
-    planet_R  = params["planet_R"]
-    planet_MU = params["planet_MU"]
-
     a = jnp.zeros_like(r)
 
     # -------------------------
@@ -168,38 +231,8 @@ def accel(r, m, params):
 
     a = a.at[idx_light].set(aL)
 
-    # -------------------------
-    # J2 perturbation
-    # -------------------------
-
-    if satellite_indices.size > 0:
-
-        r_planets = r[planet_indices]
-        r_sats = r[satellite_indices]
-
-        r_parent = r_planets[satellite_parent]
-
-        r_rel = r_sats - r_parent
-
-        x,y,z = r_rel[:,0], r_rel[:,1], r_rel[:,2]
-
-        r2 = x*x + y*y + z*z
-        r5 = r2 * r2 * jnp.sqrt(r2)
-
-        J2p = planet_J2[satellite_parent]
-        Rp  = planet_R[satellite_parent]
-        MUp = planet_MU[satellite_parent]
-
-        factor = 1.5 * J2p * MUp * Rp**2 / r5
-        z2_r2 = (z*z)/r2
-
-        ax = factor * x * (5*z2_r2 - 1)
-        ay = factor * y * (5*z2_r2 - 1)
-        az = factor * z * (5*z2_r2 - 3)
-
-        a_j2 = jnp.stack([ax,ay,az],axis=1)
-
-        a = a.at[satellite_indices].add(a_j2)
+    # General zonal gravity (J2 is degree 2; higher degrees are optional).
+    a = a + accel_zonal_harmonics(r, params)
 
     return a
 
@@ -295,9 +328,9 @@ def accel_total(r, m, params, config):
         a = sat_branch(a)
 
     # -------------------------
-    # J2 perturbation
+    # General zonal-harmonic perturbation (J2 through configured Jmax)
     # -------------------------
-    a = a + accel_J2(r, params)
+    a = a + accel_zonal_harmonics(r, params)
 
     return a
 
@@ -359,40 +392,5 @@ def accel_satellite_local(r_sat, m_sat, config):
 
 @jax.jit
 def accel_J2(r, params):
-
-    def compute(_):
-
-        r_planets = r[params.planet_indices]
-        r_sats = r[params.satellite_indices]
-
-        r_parent = r_planets[params.satellite_parent]
-
-        r_rel = r_sats - r_parent
-
-        x,y,z = r_rel[:,0], r_rel[:,1], r_rel[:,2]
-
-        r2 = x*x + y*y + z*z
-        r5 = r2 * r2 * jnp.sqrt(r2)
-
-        J2p = params.planet_J2[params.satellite_parent]
-        Rp  = params.planet_R[params.satellite_parent]
-        MUp = params.planet_MU[params.satellite_parent]
-
-        factor = 1.5 * J2p * MUp * Rp**2 / r5
-        z2_r2 = (z*z)/r2
-
-        ax = factor * x * (5*z2_r2 - 1)
-        ay = factor * y * (5*z2_r2 - 1)
-        az = factor * z * (5*z2_r2 - 3)
-
-        a_j2 = jnp.stack([ax,ay,az],axis=1)
-
-        a = jnp.zeros_like(r)
-        return a.at[params.satellite_indices].add(a_j2)
-
-    return jax.lax.cond(
-        params.satellite_indices.size > 0,
-        compute,
-        lambda _: jnp.zeros_like(r),
-        operand=None
-    )
+    """Backward-compatible name; now evaluates all configured zonal degrees."""
+    return accel_zonal_harmonics(r, params)
