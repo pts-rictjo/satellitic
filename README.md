@@ -129,7 +129,6 @@ jax_chunked_simulator( \
 
 # DEVELOPMENT SECTION : RESTRUCTURING OF THE SIMULATOR AND ANALYSIS SOCKETS
 
-
 ## Main simulator entry point
 
 See [`doc/main\_simulator.md`](doc/main_simulator.md) for the new orchestration API, coordinate-frame convention, defaults, and output-file layout. The implementation is in `satellitic.main\_simulator.main\_simulator` and reuses the existing JAX propagation core.
@@ -144,7 +143,7 @@ See [`doc/main\_simulator.md`](doc/main_simulator.md) for examples and validatio
 rules. The builder stops before JAX propagation; `main\_simulator` consumes its
 resolved `Starsystem` and continues to use the existing integration routines.
 
-## # The public version:
+## The public/local version testing:
 
 ```
 $ nix-shell satellitic.nix 
@@ -160,6 +159,7 @@ ImportSuccess: HAS JAX IN ENVIRONMENT
 the test simulation:
 
 ```
+
 if __name__=='__main__':
     import numpy as np
     from satellitic.constants import systems_5Cs142dE
@@ -228,4 +228,5 @@ if __name__=='__main__':
 
     np.sum( results_P.r-results_M.r )
     np.sum( results_P.v-results_M.v )
+
 ```
