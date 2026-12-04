@@ -179,6 +179,13 @@ def jaxcel(r, m, params):
 
     # General zonal gravity (J2 is degree 2; higher degrees are optional).
     a = a + accel_zonal_harmonics(r, params)
+    # Keep the older NN integrator path consistent with accel_total.
+    try:
+        srp_parameters = params.srp_area_to_mass
+    except AttributeError:
+        srp_parameters = None
+    if srp_parameters is not None:
+        a = a + accel_solar_radiation_pressure(r, params)
 
     return a
 
@@ -233,6 +240,8 @@ def accel(r, m, params):
 
     # General zonal gravity (J2 is degree 2; higher degrees are optional).
     a = a + accel_zonal_harmonics(r, params)
+    if "srp_area_to_mass" in params and params["srp_area_to_mass"] is not None:
+        a = a + accel_solar_radiation_pressure(r, params)
 
     return a
 
@@ -295,6 +304,56 @@ def accel_hashgrid(r, m, config):
 
     return acc
 
+@jax.jit
+def accel_solar_radiation_pressure(r, params):
+    """Cannonball SRP on configured satellites, optionally with cylindrical shadow.
+
+    ``srp_area_to_mass`` and ``srp_Cr`` are satellite-order arrays, aligned
+    with ``satellite_indices``. The acceleration points away from the Sun.
+    Shadowing uses each satellite's configured parent radius and ignores
+    penumbra, atmospheric refraction and spacecraft attitude.
+    """
+    satellite_indices = params.satellite_indices
+    if satellite_indices.size == 0:
+        return jnp.zeros_like(r)
+
+    sun_index = jnp.maximum(params.srp_sun_index, 0)
+    sun_position = r[sun_index]
+    sat_position = r[satellite_indices]
+    sun_to_sat = sat_position - sun_position[None, :]
+    distance2 = jnp.sum(sun_to_sat * sun_to_sat, axis=1)
+    tiny = jnp.finfo(r.dtype).tiny
+    distance = jnp.sqrt(jnp.maximum(distance2, tiny))
+    away_from_sun = sun_to_sat / distance[:, None]
+
+    # Solar radiation pressure at 1 AU, N/m^2. Divide force per unit area
+    # by spacecraft mass through the supplied effective A/m ratio.
+    p0 = jnp.asarray(4.560e-6, dtype=r.dtype)
+    au = jnp.asarray(149597870700.0, dtype=r.dtype)
+    magnitude = (p0 * params.srp_Cr * params.srp_area_to_mass
+                 * (au / distance) ** 2)
+
+    # 0 = no shadow; 1 = cylindrical umbra. The shadow axis is the
+    # parent-to-Sun direction, and the cylinder radius is the parent's R.
+    parent_positions = r[params.planet_indices][params.satellite_parent]
+    sat_from_parent = sat_position - parent_positions
+    parent_to_sun = sun_position[None, :] - parent_positions
+    parent_sun_distance = jnp.linalg.norm(parent_to_sun, axis=1)
+    parent_to_sun_hat = parent_to_sun / jnp.maximum(parent_sun_distance[:, None], tiny)
+    axial = jnp.sum(sat_from_parent * parent_to_sun_hat, axis=1)
+    perpendicular = sat_from_parent - axial[:, None] * parent_to_sun_hat
+    perpendicular_distance = jnp.linalg.norm(perpendicular, axis=1)
+    parent_radius = params.planet_R[params.satellite_parent]
+    in_umbra = (axial < 0.0) & (perpendicular_distance < parent_radius)
+    shadow_enabled = params.srp_shadow_model == 1
+    illumination = jnp.where(shadow_enabled & in_umbra, 0.0, 1.0)
+
+    enabled = (params.srp_sun_index >= 0) & (distance2 > 0.0)
+    magnitude = jnp.where(enabled, magnitude * illumination, 0.0)
+    sat_acceleration = magnitude[:, None] * away_from_sun
+    return jnp.zeros_like(r).at[satellite_indices].add(sat_acceleration)
+
+
 @partial(jax.jit, static_argnames=["config"])
 def accel_total(r, m, params, config):
 
@@ -328,9 +387,13 @@ def accel_total(r, m, params, config):
         a = sat_branch(a)
 
     # -------------------------
-    # General zonal-harmonic perturbation (J2 through configured Jmax)
-    # -------------------------
+    # General zonal-harmonic perturbation (J2 through configured Jmax).
     a = a + accel_zonal_harmonics(r, params)
+
+    # Optional non-gravitational cannonball solar-radiation pressure.
+    # The zero-filled default arrays make the feature inert unless configured.
+    if params.srp_area_to_mass is not None:
+        a = a + accel_solar_radiation_pressure(r, params)
 
     return a
 

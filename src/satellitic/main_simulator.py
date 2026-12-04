@@ -297,7 +297,7 @@ def main_simulator(
     import jax.numpy as jnp
 
     from . import constants as constants_module
-    from .constants import build_params, DynamicParams, StaticConfig
+    from .constants import build_params, _build_srp_dynamic_parameters, DynamicParams, StaticConfig
     from .builder import build_simulation
     from .simulator import initialize_state, run_chunk
     from .iotools import TrajectoryManager
@@ -372,6 +372,7 @@ def main_simulator(
         planet_MU=jnp.asarray(base["planet_MU"]),
         planet_Jn=jnp.asarray(base["planet_Jn"]),
         planet_Jn_axis=jnp.asarray(base["planet_Jn_axis"]),
+        **_build_srp_dynamic_parameters(base, rp, r.dtype),
         restitution=float(rp["restitution"]),
         radii=jnp.ones(len(r), dtype=r.dtype),
         m=m,

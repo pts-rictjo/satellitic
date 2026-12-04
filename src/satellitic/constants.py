@@ -852,6 +852,13 @@ class DynamicParams(NamedTuple):
     planet_Jn: jnp.ndarray | None = None       # (parent, n=2..Nmax)
     planet_Jn_axis: jnp.ndarray | None = None  # (parent, 3), inertial frame
 
+    # Optional cannonball solar-radiation-pressure model. Arrays are indexed
+    # in the same order as satellite_indices; zero A/m disables an entry.
+    srp_sun_index: jnp.ndarray | None = None
+    srp_area_to_mass: jnp.ndarray | None = None  # m^2/kg
+    srp_Cr: jnp.ndarray | None = None            # dimensionless
+    srp_shadow_model: jnp.ndarray | None = None  # 0=none, 1=cylindrical
+
 
 class SimStateNN(NamedTuple):
     r: jnp.ndarray
@@ -951,6 +958,57 @@ def build_run_system_ledger( run_system , run_parameters , constants = constants
     ledger .convert_partition_types(xp)
 
 
+def _build_srp_dynamic_parameters(base, run_parameters, dtype):
+    """Resolve optional SRP settings into fixed-shape arrays before JIT.
+
+    ``solar_radiation_pressure`` accepts enabled, area_to_mass_m2_per_kg,
+    Cr and shadow_model (none/cylindrical). Scalars broadcast to all satellites;
+    vectors must have one value per satellite, in satellite_indices order.
+    """
+    import numpy as np
+    import jax.numpy as jnp
+
+    cfg = run_parameters.get("solar_radiation_pressure", {}) or {}
+    n = len(base["satellite_indices"])
+    enabled = bool(cfg.get("enabled", False))
+    sun_index = int(np.asarray(base.get("sun_index", -1)))
+    if enabled and sun_index < 0:
+        raise ValueError("SRP is enabled but no particle named 'Sun' exists")
+    if enabled and cfg.get("area_to_mass_m2_per_kg") is None:
+        raise ValueError(
+            "SRP is enabled but area_to_mass_m2_per_kg was not supplied; "
+            "provide a scalar or one value per satellite"
+        )
+
+    def per_satellite(value, default, label):
+        arr = np.asarray(default if value is None else value, dtype=np.float64)
+        if arr.ndim == 0:
+            arr = np.full((n,), float(arr), dtype=np.float64)
+        if arr.shape != (n,):
+            raise ValueError(f"SRP {label} must be a scalar or have shape ({n},)")
+        if np.any(~np.isfinite(arr)) or np.any(arr < 0.0):
+            raise ValueError(f"SRP {label} must contain finite non-negative values")
+        return jnp.asarray(arr if enabled else np.zeros(n), dtype=dtype)
+
+    shadow = str(cfg.get("shadow_model", "none")).lower()
+    if shadow not in ("none", "cylindrical"):
+        raise ValueError("SRP shadow_model must be 'none' or 'cylindrical'")
+    if enabled and shadow == "cylindrical" and n:
+        parents = np.asarray(base["satellite_parent"], dtype=int)
+        radii = np.asarray(base["planet_R"], dtype=float)
+        if np.any(radii[parents] <= 0.0):
+            raise ValueError(
+                "Cylindrical SRP shadowing requires a positive reference radius "
+                "for every satellite parent"
+            )
+    return {
+        "srp_sun_index": jnp.asarray(sun_index, dtype=jnp.int32),
+        "srp_area_to_mass": per_satellite(cfg.get("area_to_mass_m2_per_kg"), 0.0, "area_to_mass_m2_per_kg"),
+        "srp_Cr": per_satellite(cfg.get("Cr"), 1.3, "Cr"),
+        "srp_shadow_model": jnp.asarray(1 if shadow == "cylindrical" else 0, dtype=jnp.int32),
+    }
+
+
 def build_params(run_system, bUseJax=bUseJax ):
     """Build JAX-friendly arrays for the N-body and satellite gravity models.
 
@@ -972,6 +1030,11 @@ def build_params(run_system, bUseJax=bUseJax ):
     ledger = run_system.ledger
     flat_constants = ledger.constants()
     G = flat_constants['G']
+    # Resolve the Sun once on the host. This is static topology, not a traced
+    # Python lookup inside the force kernel. -1 means no Sun is present.
+    _, _, _, _, particle_names = run_system.phase_state()
+    sun_matches = [i for i, name in enumerate(particle_names) if str(name).lower() == 'sun']
+    sun_index = int(sun_matches[0]) if sun_matches else -1
 
     idx_massive, idx_light = ledger.get_mass_partition()
     Nm = len(idx_massive)
@@ -1036,6 +1099,7 @@ def build_params(run_system, bUseJax=bUseJax ):
         "planet_MU": xp.asarray(planet_MU, dtype=float),
         "planet_Jn": planet_Jn_host,
         "planet_Jn_axis": planet_axes_host,
+        "sun_index": xp.asarray(sun_index, dtype=xp.int32),
     }
     return params
 

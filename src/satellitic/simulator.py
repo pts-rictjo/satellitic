@@ -21,7 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 from .constants     import constants_solar_system, solarsystem
 from .constants     import celestial_types, build_run_system
-from .constants     import build_params, StaticConfig, DynamicParams, SimStateNN, SimState
+from .constants     import build_params, _build_srp_dynamic_parameters, StaticConfig, DynamicParams, SimStateNN, SimState
 from .special       import morton_sort, normalize
 from .neighbors     import build_neighbor_list, build_neighbor_list_from_cells, build_block_neighbor_list, VerletNeighborManager
 from .gravity       import accel, jaxcel, accel_total
@@ -563,6 +563,7 @@ def jax_chunked_simulator(
         planet_MU=jnp.array(base["planet_MU"]),
         planet_Jn=jnp.array(base["planet_Jn"]),
         planet_Jn_axis=jnp.array(base["planet_Jn_axis"]),
+        **_build_srp_dynamic_parameters(base, run_parameters, r.dtype),
 
         restitution=run_parameters.get("restitution", 1.0),
         radii=jnp.ones(len(r)),  # or real radii
