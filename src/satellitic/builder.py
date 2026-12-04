@@ -283,6 +283,33 @@ def _resolve_initial_conditions(
     return state
 
 
+def _count_dict_satellites(data_dict: Mapping) -> dict[str, int]:
+    """Return the number of generated satellites in each constellation group.
+
+    DictSatellites expects a mapping such as ``{"A": [(h, planes, sats, inc, raan), ...]}``.
+    Each shell contributes ``n_planes * sats_per_plane`` particles.
+    """
+    counts: dict[str, int] = {}
+    for constellation_name, shells in data_dict.items():
+        count = 0
+        for shell_index, shell in enumerate(shells):
+            if len(shell) != 5:
+                raise ValueError(
+                    f"Constellation {constellation_name!r}, shell {shell_index}: "
+                    "expected (height_km, n_planes, sats_per_plane, inclination_deg, raan0_deg)"
+                )
+            n_planes = int(shell[1])
+            sats_per_plane = int(shell[2])
+            if n_planes < 1 or sats_per_plane < 1:
+                raise ValueError(
+                    f"Constellation {constellation_name!r}, shell {shell_index}: "
+                    "n_planes and sats_per_plane must be positive"
+                )
+            count += n_planes * sats_per_plane
+        counts[str(constellation_name)] = count
+    return counts
+
+
 def _legacy_constants(universe: Mapping, body_constants: Mapping[str, Mapping],
                       old_flat: Mapping | None) -> dict:
     """Create the callable dictionary expected by the existing InteractionLedger."""
@@ -401,11 +428,23 @@ def build_simulation(
                     )
                 satellites = TLESatellites(**kwargs)
             elif isinstance(satellite_input, Mapping):
+                # A single DictSatellites instance may contain many named
+                # constellation groups (e.g. A/B/D).  It is one parent
+                # population object, not one satellite.
+                expected_by_constellation = _count_dict_satellites(satellite_input)
+                expected_count = sum(expected_by_constellation.values())
                 satellites = DictSatellites(
                     data_dict=satellite_input, planet=parent_name, tag=tag,
                     R_PLANET=parent_props["radius_m"],
                     MU_PLANET=parent_props["mu_m3_s2"],
                 )
+                actual_count = len(satellites.m_)
+                if actual_count != expected_count:
+                    raise RuntimeError(
+                        f"Satellite construction mismatch for {parent_name!r}: "
+                        f"expected {expected_count} particles from groups "
+                        f"{expected_by_constellation}, got {actual_count}"
+                    )
             else:
                 raise TypeError(
                     f"Satellite population for {parent_name!r} must be a TLE path or constellation mapping"
@@ -422,6 +461,9 @@ def build_simulation(
                 "parent_index": parent_index,
                 "first_satellite_index": first_index,
                 "count": len(satellites.m_),
+                "constellation_counts": (
+                    expected_by_constellation if isinstance(satellite_input, Mapping) else None
+                ),
             })
 
     # Keep resolved names/indexes stable for downstream consumers.

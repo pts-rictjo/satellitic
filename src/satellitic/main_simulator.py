@@ -232,6 +232,7 @@ def main_simulator(
     ledger_filename=None,
     bVerbose=True,
     bDebug=False,
+    return_details=False,
 ):
     """
     Build a system, establish its initial inertial frame, and propagate it.
@@ -246,6 +247,10 @@ def main_simulator(
 
     Omitted definitions inherit the built-in Solar-system preset. The builder
     resolves all overrides before the phase state is passed to JAX.
+
+    Returns the final SimState by default, matching jax_chunked_simulator.
+    Set return_details=True to return a dictionary containing the state and
+    the ledger/frame/build metadata.
     """
     import jax.numpy as jnp
 
@@ -408,7 +413,14 @@ def main_simulator(
         print(f"Simulated duration: {total_time:g} s")
         print(f"Ledger topology: {ledger_path}")
         if satellite_topology:
-            print(f"Satellite populations: {len(satellite_topology)}")
+            satellite_objects = getattr(run_system, "satellites_object", None) or []
+            satellite_count = sum(len(item[1].m_) for item in satellite_objects)
+            print(
+                f"Satellite populations: {len(satellite_objects)} parent population(s); "
+                f"individual satellites: {satellite_count:,}"
+            )
+            for parent_name, satellites in satellite_objects:
+                print(f"  {parent_name}: {len(satellites.m_):,} satellites")
 
     sim_time = 0.0
     try:
@@ -440,6 +452,12 @@ def main_simulator(
     if bDebug:
         r_final = np.asarray(state.r)
         print("Final positions (m):", r_final)
+
+    # Match the original simulator API: the default result is the final
+    # JAX SimState (r, v, a).  Metadata remains available on disk in the
+    # ledger sidecar; callers that need the orchestration objects can opt in.
+    if not return_details:
+        return state
 
     return {
         "state": state,
