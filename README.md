@@ -146,20 +146,20 @@ resolved `Starsystem` and continues to use the existing integration routines.
 
 ## # The public version:
 
-´´´
+```
 $ nix-shell satellitic.nix 
-´´´
+```
 
 in python basics:
 
-´´´
+```
 >>> from satellitic import simulation as satsim
 ImportSuccess: HAS JAX IN ENVIRONMENT
-´´´
+```
 
 the test simulation:
 
-´´´
+```
 if __name__=='__main__':
     import numpy as np
     from satellitic.constants import systems_5Cs142dE
@@ -228,5 +228,4 @@ if __name__=='__main__':
 
     np.sum( results_P.r-results_M.r )
     np.sum( results_P.v-results_M.v )
-    
-´´´
+```
