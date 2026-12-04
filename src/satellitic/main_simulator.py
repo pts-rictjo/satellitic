@@ -6,9 +6,12 @@ unchanged. It replaces the older input/setup/output orchestration.
 
 Coordinate convention
 ---------------------
-At t=0, the most massive particle is translated to the origin and its
-initial velocity is subtracted from every particle velocity. The axes are
-inertial and are not rotated or continuously recentered.
+The default ``barycentric`` mode preserves initial positions and subtracts
+the full-system centre-of-mass velocity after satellite populations have
+been attached. In legacy missing-velocity mode, the builder first performs
+the historical celestial-only barycentric correction, before satellites
+inherit their parent velocities. The axes are inertial and are not rotated
+or continuously recentered.
 
 The optional sphere/box describes the simulation domain only. It does not
 truncate Newtonian gravity or alter propagation.
@@ -56,13 +59,15 @@ def _jsonable(value):
 
 
 def _set_simulation_frame(run_system, domain=None, coordinate_frame="barycentric"):
-    """Apply a fixed Galilean frame transformation.
+    """Apply a selectable Galilean frame transformation to the initial state.
 
-    ``barycentric`` reproduces the old jax_chunked_simulator convention:
-    leave positions unchanged and subtract the mass-weighted system velocity.
-    ``most_massive`` translates the most massive particle to the origin and
-    subtracts its velocity. ``inertial`` leaves both positions and velocities
-    unchanged.
+    ``barycentric`` is the legacy default: positions are left untouched and
+    the full-system centre-of-mass velocity is subtracted. This is the final
+    correction from the old execution path; when legacy velocities are guessed,
+    the builder has already performed the old celestial-only correction before
+    satellites were appended. ``most_massive`` retains the newer behaviour of moving
+    the most massive particle to the origin and to rest. ``inertial`` applies
+    no transformation.
     """
     r, v, m, types, names = run_system.phase_state()
     r = np.asarray(r, dtype=np.float64)
@@ -79,33 +84,40 @@ def _set_simulation_frame(run_system, domain=None, coordinate_frame="barycentric
     if not np.all(np.isfinite(r)) or not np.all(np.isfinite(v)):
         raise ValueError("Initial positions and velocities must be finite")
     if not np.all(np.isfinite(m)) or np.any(m < 0):
-        raise ValueError("Particle masses must be finite and non-negative")
+        raise ValueError("Initial particle masses must be finite and non-negative")
 
-    mode = str(coordinate_frame).lower()
-    if mode == "barycentric":
+    if coordinate_frame == "barycentric":
         total_mass = float(np.sum(m))
         if total_mass <= 0.0:
-            raise ValueError("A barycentric frame requires positive total mass")
-        i0 = -1
-        name0 = "system_barycentre"
-        r0 = np.zeros(3, dtype=np.float64)
-        v0 = np.sum(m[:, None] * v, axis=0) / total_mass
-    elif mode == "most_massive":
+            raise ValueError("Cannot establish barycentric frame: total mass is zero")
+        v_cm = np.sum(m[:, None] * v, axis=0) / total_mass
+        run_system.r_ = r.copy()  # Historical implementation never translated positions.
+        run_system.v_ = v - v_cm
+        origin_index = -1
+        origin_name = "system_barycentre_velocity_reference"
+        origin_position = [0.0, 0.0, 0.0]
+        origin_velocity = v_cm
+    elif coordinate_frame == "most_massive":
         i0 = int(np.argmax(m))
-        name0 = str(names[i0])
         r0 = r[i0].copy()
         v0 = v[i0].copy()
-    elif mode == "inertial":
-        i0 = -1
-        name0 = "inertial_origin"
-        r0 = np.zeros(3, dtype=np.float64)
-        v0 = np.zeros(3, dtype=np.float64)
+        run_system.r_ = r - r0
+        run_system.v_ = v - v0
+        origin_index = i0
+        origin_name = str(names[i0])
+        origin_position = r0
+        origin_velocity = v0
+    elif coordinate_frame == "inertial":
+        run_system.r_ = r.copy()
+        run_system.v_ = v.copy()
+        origin_index = -1
+        origin_name = "inertial_origin"
+        origin_position = np.zeros(3)
+        origin_velocity = np.zeros(3)
     else:
-        raise ValueError("coordinate_frame must be 'barycentric', 'most_massive', or 'inertial'")
-
-    # Fixed Galilean transformation at t=0; axes remain inertial.
-    run_system.r_ = r - r0
-    run_system.v_ = v - v0
+        raise ValueError(
+            "coordinate_frame must be 'barycentric', 'most_massive', or 'inertial'"
+        )
 
     shape = "unbounded"
     parameters = None
@@ -129,10 +141,10 @@ def _set_simulation_frame(run_system, domain=None, coordinate_frame="barycentric
             raise ValueError("domain.shape must be 'unbounded', 'sphere', or 'box'")
 
     return SimulationFrame(
-        origin_particle_index=i0,
-        origin_particle_name=name0,
-        origin_position_m=r0.tolist(),
-        origin_velocity_m_s=v0.tolist(),
+        origin_particle_index=origin_index,
+        origin_particle_name=origin_name,
+        origin_position_m=np.asarray(origin_position).tolist(),
+        origin_velocity_m_s=np.asarray(origin_velocity).tolist(),
         domain_shape=shape,
         domain_parameters=parameters,
     )
@@ -258,6 +270,7 @@ def main_simulator(
     bVerbose=True,
     bDebug=False,
     return_details=False,
+    initial_velocity_mode="legacy",
     coordinate_frame="barycentric",
 ):
     """
@@ -268,18 +281,18 @@ def main_simulator(
       * system_constants: legacy flat constants dictionary (compatibility)
       * satellite_topology: {parent_name: constellation_dict_or_tle_path}
       * universe_constants: fundamental constants, e.g. G
-      * celestial_constants: per-body mass, radius, MU, J2, etc.
+      * celestial_constants: per-body mass, radius, MU, unnormalised zonal_harmonics,
+        and a fixed inertial-frame spin_axis (legacy J2 remains supported).
       * initial_conditions: per-body position_m and velocity_m_s vectors
+      * initial_velocity_mode: 'legacy' (default) or 'parent_tangent'
+      * coordinate_frame: 'barycentric' (default), 'most_massive', or 'inertial'
 
     Omitted definitions inherit the built-in Solar-system preset. The builder
     resolves all overrides before the phase state is passed to JAX.
 
     Returns the final SimState by default, matching jax_chunked_simulator.
     Set return_details=True to return a dictionary containing the state and
-    the ledger/frame/build metadata. The default coordinate_frame='barycentric'
-    reproduces the old chunked simulator's final COM-velocity correction and
-    leaves the initial position coordinates unchanged. Use 'most_massive' for
-    the alternative central-object frame or 'inertial' for no transformation.
+    the ledger/frame/build metadata.
     """
     import jax.numpy as jnp
 
@@ -290,6 +303,17 @@ def main_simulator(
     from .iotools import TrajectoryManager
 
     rp = dict(run_parameters or {})
+    # Explicit keyword arguments make the compatibility switches discoverable;
+    # run_parameters may override them for configuration-file workflows.
+    initial_velocity_mode = rp.pop("initial_velocity_mode", initial_velocity_mode)
+    coordinate_frame = rp.pop("coordinate_frame", coordinate_frame)
+    if initial_velocity_mode not in {"legacy", "parent_tangent"}:
+        raise ValueError("initial_velocity_mode must be 'legacy' or 'parent_tangent'")
+    if coordinate_frame not in {"barycentric", "most_massive", "inertial"}:
+        raise ValueError("coordinate_frame must be 'barycentric', 'most_massive', or 'inertial'")
+    # Retain the selected modes in the ledger sidecar for reproducibility.
+    rp["initial_velocity_mode"] = initial_velocity_mode
+    rp["coordinate_frame"] = coordinate_frame
     rp.setdefault("dt", 0.5)
     rp.setdefault("Nframes", 1)
     rp.setdefault("steps_per_frame", 100)
@@ -316,6 +340,7 @@ def main_simulator(
         celestial_constants=celestial_constants,
         initial_conditions=initial_conditions,
         satellite_topology=satellite_topology,
+        initial_velocity_mode=initial_velocity_mode,
     )
     run_system = built.run_system
     topology = built.system_topology
@@ -345,6 +370,8 @@ def main_simulator(
         planet_J2=jnp.asarray(base["planet_J2"]),
         planet_R=jnp.asarray(base["planet_R"]),
         planet_MU=jnp.asarray(base["planet_MU"]),
+        planet_Jn=jnp.asarray(base["planet_Jn"]),
+        planet_Jn_axis=jnp.asarray(base["planet_Jn_axis"]),
         restitution=float(rp["restitution"]),
         radii=jnp.ones(len(r), dtype=r.dtype),
         m=m,

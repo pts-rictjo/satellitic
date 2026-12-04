@@ -258,7 +258,7 @@ def _resolve_body_constants(
 def _resolve_initial_conditions(
     descriptors: Mapping[str, dict], legacy_state: Mapping[str, dict],
     constants: Mapping[str, dict], overrides: Mapping[str, Mapping] | None,
-    G: float,
+    G: float, initial_velocity_mode: str = "legacy",
 ) -> dict[str, dict]:
     overrides = overrides or {}
     unknown = set(overrides) - set(descriptors)
@@ -276,13 +276,24 @@ def _resolve_initial_conditions(
             base["velocity_m_s"] = _as_vector(base["velocity_m_s"], f"{name}.velocity_m_s").tolist()
         state[name] = base
 
-    # Generate only missing velocities.  Parent-relative circular velocity is a
-    # deterministic fallback, not an ephemeris or high-accuracy orbit solution.
+    if initial_velocity_mode not in {"legacy", "parent_tangent"}:
+        raise ValueError(
+            "initial_velocity_mode must be 'legacy' or 'parent_tangent'"
+        )
+
+    # The original Starsystem behaviour was all-or-nothing: if even one body
+    # lacked a velocity, guess_initial_velocities() replaced the velocities of
+    # every celestial body. Preserve that detail in legacy mode because mixed
+    # supplied/guessed velocities do not reproduce the historical initial state.
+    regenerate_all = (
+        initial_velocity_mode == "legacy"
+        and any(item.get("velocity_m_s") is None for item in state.values())
+    )
     visiting: set[str] = set()
 
     def velocity_for(name: str) -> np.ndarray:
         current = state[name].get("velocity_m_s")
-        if current is not None:
+        if current is not None and not regenerate_all:
             return np.asarray(current, dtype=float)
         if name in visiting:
             raise ValueError(f"Cycle in parent topology involving {name!r}")
@@ -301,25 +312,68 @@ def _resolve_initial_conditions(
             distance = float(np.linalg.norm(r))
             if distance <= 0 or not math.isfinite(distance):
                 raise ValueError(f"Cannot generate orbit for {name!r}: zero parent-relative distance")
-            mu = G * (constants[name]["mass_kg"] + constants[parent]["mass_kg"])
-            normal = _as_vector(state[name].get("orbital_pole", [0, 0, 1]), f"{name}.orbital_pole")
-            normal_norm = np.linalg.norm(normal)
-            if normal_norm == 0:
-                raise ValueError(f"{name}.orbital_pole cannot be zero")
-            normal /= normal_norm
-            radial = r / distance
-            tangent = np.cross(normal, radial)
-            tangent_norm = np.linalg.norm(tangent)
-            if tangent_norm < 1e-14:
-                raise ValueError(f"{name}.orbital_pole is parallel to its radial vector")
-            tangent /= tangent_norm
-            vel = vp + math.sqrt(mu / distance) * tangent
+            parent_mass = constants[parent]["mass_kg"]
+
+            if initial_velocity_mode == "legacy":
+                # Exact historical convention: all guessed orbital velocities
+                # point along +Y, and use the parent's mass only (not the
+                # two-body sum). The original Solar System input represented
+                # orbital radii along +X, so this reproduces its default guess.
+                speed = math.sqrt(G * parent_mass / distance)
+                vel = vp + np.array([0.0, speed, 0.0])
+            else:
+                # Alternative geometric approximation: local prograde tangent
+                # about the supplied orbital pole, using the two-body mu.
+                mu = G * (constants[name]["mass_kg"] + parent_mass)
+                normal = _as_vector(state[name].get("orbital_pole", [0, 0, 1]), f"{name}.orbital_pole")
+                normal_norm = np.linalg.norm(normal)
+                if normal_norm == 0:
+                    raise ValueError(f"{name}.orbital_pole cannot be zero")
+                normal /= normal_norm
+                radial = r / distance
+                tangent = np.cross(normal, radial)
+                tangent_norm = np.linalg.norm(tangent)
+                if tangent_norm < 1e-14:
+                    raise ValueError(f"{name}.orbital_pole is parallel to its radial vector")
+                tangent /= tangent_norm
+                vel = vp + math.sqrt(mu / distance) * tangent
         visiting.remove(name)
         state[name]["velocity_m_s"] = vel.tolist()
         return vel
 
     for body_name in descriptors:
         velocity_for(body_name)
+
+    # The historical Starsystem.guess_initial_velocities() performed a
+    # barycentric velocity correction on the celestial bodies at this point,
+    # before any satellite populations were attached. Satellites subsequently
+    # inherited these corrected parent velocities. The main simulator then
+    # performed a second barycentric correction after adding all satellites.
+    # These two stages are NOT generally equivalent to one correction on the
+    # raw celestial + satellite velocities, because the satellites inherit the
+    # first correction. Preserve the sequence only for the legacy all-or-nothing
+    # missing-velocity path; fully supplied velocities were not pre-corrected
+    # by Starsystem.assign_from_dict().
+    if regenerate_all:
+        masses = np.asarray(
+            [constants[name]["mass_kg"] for name in descriptors],
+            dtype=np.float64,
+        )
+        velocities = np.asarray(
+            [state[name]["velocity_m_s"] for name in descriptors],
+            dtype=np.float64,
+        )
+        total_mass = float(np.sum(masses))
+        if total_mass <= 0.0:
+            raise ValueError(
+                "Cannot apply legacy celestial barycentric correction: "
+                "total celestial mass is zero"
+            )
+        celestial_v_cm = np.sum(masses[:, None] * velocities, axis=0) / total_mass
+        velocities -= celestial_v_cm
+        for index, name in enumerate(descriptors):
+            state[name]["velocity_m_s"] = velocities[index].tolist()
+
     return state
 
 
@@ -374,14 +428,17 @@ def build_simulation(
     universe_constants=None, celestial_constants=None,
     initial_conditions=None, satellite_topology=None,
     satellite_epoch=None,
+    initial_velocity_mode="legacy",
 ) -> BuiltSimulation:
     """Resolve standard definitions plus overrides and construct a Starsystem.
 
     ``system_topology`` accepts either the existing five-field body records or
     descriptors such as ``{"Earth": {"type": "Planet", "parent": "Sun"}}``.
     For descriptor topology, each body needs celestial mass/radius and an
-    initial position. Missing velocities are generated from its parent using
-    a circular-orbit approximation.
+    initial position. Missing velocities use ``initial_velocity_mode``:
+    ``legacy`` reproduces the original +Y, parent-mass-only guess and its
+    all-or-nothing fallback; ``parent_tangent`` uses a geometric tangent and
+    the two-body gravitational parameter.
 
     ``celestial_constants`` may provide ``zonal_harmonics`` (unnormalised
     J_n coefficients keyed by degree) and ``spin_axis`` (a fixed unit vector
@@ -433,7 +490,8 @@ def build_simulation(
         # gravity model is supplied.  This also keeps legacy build_params usable.
         props.setdefault("J2", 0.0)
     initial = _resolve_initial_conditions(
-        descriptors, legacy_state, body_constants, initial_conditions, resolved_universe["G"]
+        descriptors, legacy_state, body_constants, initial_conditions,
+        resolved_universe["G"], initial_velocity_mode=initial_velocity_mode
     )
 
     # Build the existing Starsystem container directly.  This avoids its legacy
