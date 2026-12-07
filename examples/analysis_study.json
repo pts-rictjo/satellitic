@@ -1,0 +1,21 @@
+{
+  "schema": "satellitic.study",
+  "schema_version": 1,
+  "study": {
+    "id": "visibility_nco_v1",
+    "name": "Visibility, service eligibility and co-frequency Nco"
+  },
+  "visibility": {
+    "service_elevation_min_deg": 10.0,
+    "victim_visibility_min_deg": 0.0
+  },
+  "cofrequency": {
+    "frequency_tolerance_hz": 0.0
+  },
+  "execution": {
+    "chunk_frames": 128,
+    "realizations": 1000,
+    "assignment_sampling": "per_frame",
+    "seed": 42
+  }
+}

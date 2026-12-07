@@ -1,0 +1,130 @@
+{
+  "schema": "satellitic.scenario",
+  "schema_version": 1,
+  "scenario": {
+    "name": "Earth visibility and co-frequency bootstrap",
+    "description": "Illustrative spherical-Earth scenario; replace all geometry and radio values with study data."
+  },
+  "simulation": {
+    "trajectory": "../trajectory_ABD.trj",
+    "metadata": "../trajectory_ABD.meta.json",
+    "ledger": "../trajectory_ABD.ledger.json"
+  },
+  "environment": {
+    "primary_body": "Earth",
+    "body_shape": "sphere",
+    "reference_radius_m": 6378137.0,
+    "body_orientation": {
+      "model": "uniform_rotation",
+      "spin_axis_inertial": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "angular_rate_rad_s": 7.292115e-05,
+      "prime_meridian_angle_rad": 0.0
+    }
+  },
+  "selection": {
+    "satellite_parent": "Earth",
+    "satellite_ids": [
+      "A",
+      "B",
+      "D"
+    ]
+  },
+  "ground_points": [
+    {
+      "id": "GS_001",
+      "longitude_deg": 12.0,
+      "latitude_deg": 57.0,
+      "height_m": 100.0,
+      "receiver_station_ids": [
+        "GS_RX_001"
+      ]
+    },
+    {
+      "id": "GS_002",
+      "longitude_deg": 18.0,
+      "latitude_deg": 59.0,
+      "receiver_station_ids": [
+        "GS_RX_002"
+      ]
+    }
+  ],
+  "stations": {
+    "GS_RX_001": {
+      "type": "terrestrial",
+      "role": "receiver",
+      "receiver": {
+        "frequency_hz": 80000000000.0,
+        "bandwidth_hz": 100000000.0
+      }
+    },
+    "GS_RX_002": {
+      "type": "terrestrial",
+      "role": "receiver",
+      "receiver": {
+        "frequency_hz": 80000000000.0,
+        "bandwidth_hz": 100000000.0
+      }
+    },
+    "NGSO_TX": {
+      "type": "spaceborne",
+      "role": "transmitter",
+      "transmitter": {
+        "frequency_hz": 80000000000.0,
+        "bandwidth_hz": 100000000.0
+      }
+    }
+  },
+  "satellite_station_assignments": {
+    "A": [
+      "NGSO_TX"
+    ],
+    "B": [
+      "NGSO_TX"
+    ],
+    "D": [
+      "NGSO_TX"
+    ]
+  },
+  "satellite_allowed_ground_points": {
+    "A": [
+      "GS_001",
+      "GS_002"
+    ],
+    "B": [
+      "GS_001",
+      "GS_002"
+    ],
+    "D": [
+      "GS_001",
+      "GS_002"
+    ]
+  },
+  "pointing_overrides": [
+    {
+      "station_ids": [
+        "GS_RX_001",
+        "GS_RX_002"
+      ],
+      "pointing": {
+        "type": "random",
+        "frame": "local_enu",
+        "sampling": "per_run",
+        "distribution": {
+          "type": "uniform",
+          "azimuth_range_deg": [
+            0.0,
+            360.0
+          ],
+          "elevation_range_deg": [
+            -5.0,
+            5.0
+          ]
+        }
+      }
+    }
+  ]
+}
