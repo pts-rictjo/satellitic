@@ -230,3 +230,12 @@ if __name__=='__main__':
     np.sum( results_P.v-results_M.v )
 
 ```
+
+## JPL/Horizons Solar System initial conditions
+
+A reproducible major-body point-mass topology can be initialized from
+JPL Horizons at a TDB epoch (J2000.0 by default). The state vectors are
+geometric, SSB-relative ICRF vectors. Use `coordinate_frame="ssb_icrf"`
+to preserve them without a centre-of-mass velocity correction. See
+[`docs/solar_system_ephemeris.md`](docs/solar_system_ephemeris.md) and
+[`examples/solar_system_j2000.py`](examples/solar_system_j2000.py).
