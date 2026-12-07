@@ -20,8 +20,6 @@ import requests
 import datetime
 import matplotlib.pyplot as plt
 
-# SGP4
-from sgp4.api import Satrec, jday
 
 # Optional dependencies: astropy (for precise TEME->ECEF), cupy (GPU)
 ASTROPY_AVAILABLE = False

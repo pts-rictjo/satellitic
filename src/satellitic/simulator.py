@@ -620,7 +620,7 @@ def jax_chunked_simulator(
             trajectory_filename,
             particle_types = run_system.get_particle_types(),
             dt_frame = dt * steps_per_frame,
-            version = 2,
+            version = 3, precision = params.get("trajectory precision", params.get("trajectory_precision", "float64")),
             flags = iFlag,
             dynamic = params.get("debris", False),
         )

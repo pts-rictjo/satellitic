@@ -441,7 +441,7 @@ def main_simulator(
             particle_types=np.asarray(particle_types),
             particle_names=[str(x) for x in np.asarray(particle_names)],
             dt_frame=dt * steps_per_frame,
-            version=2,
+            version=3, precision=rp.get("trajectory precision", rp.get("trajectory_precision", "float64")),
             flags=flags,
             metadata={
                 "coordinate_frame": asdict(frame),

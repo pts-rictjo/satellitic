@@ -14,8 +14,6 @@ lic_ = """
    limitations under the License.
 """
 from .init import *
-from sgp4.api import Satrec
-from sgp4.conveniences import jday_datetime
 import numpy as np
 from datetime import datetime
 import struct
@@ -128,15 +126,22 @@ class TrajectoryManager:
     FLAG_MASS = 1 << 2
     FLAG_TYPE = 1 << 3
     FLAG_DYN  = 1 << 4
+    # TRJX v3: all floating-point frame fields (positions, velocities, masses)
+    # use little-endian float64 when this flag is set; otherwise float32.
+    FLAG_FLOAT64 = 1 << 5
 
     def __init__(self, filename, particle_types=None, dt_frame=1.0,
-                 version=2, flags=None, dynamic=False,
+                 version=3, flags=None, dynamic=False, precision="float64",
                  particle_names=None, metadata=None):
         import pickle as pwrite
         self.pwrite_    = pwrite
 
         self.filename_ = filename
-        self.f = open(filename, "wb")
+        # A manager constructed without a particle table is a reader unless
+        # dynamic=True explicitly requests a dynamic-particle writer.  This
+        # avoids truncating an existing trajectory before open_for_read().
+        self._read_mode = particle_types is None and not dynamic
+        self.f = None
 
         # Sidecar metadata is deliberately kept outside the binary trajectory.
         # Names can be supplied explicitly or captured by write_cdp().
@@ -146,12 +151,26 @@ class TrajectoryManager:
         self.metadata = dict(metadata or {})
         self._metadata_written = False
 
-        self.version = version
+        self.version = int(version)
         self.dt_frame = dt_frame
+        if self.version not in (1, 2, 3):
+            raise ValueError("Trajectory version must be 1, 2 or 3")
+        if precision not in ("float32", "float64"):
+            raise ValueError("precision must be 'float32' or 'float64'")
+        if self.version == 2 and precision == "float64":
+            # v2 has no dtype marker and is defined as float32.
+            precision = "float32"
+        if self.version == 1:
+            precision = "float32"
+        self.precision = precision
+        self.float_dtype = np.dtype("<f8" if precision == "float64" else "<f4")
         self.N_steps_written = 0
         self.bUseJax = bUseJax
+        if self._read_mode:
+            return
+        self.f = open(filename, "wb")
 
-        if version == 1:
+        if self.version == 1:
             # ---- legacy mode ----
             self.N = len(particle_types)
             self.flags = self.FLAG_POS
@@ -176,6 +195,14 @@ class TrajectoryManager:
             else:
                 self.N = len(particle_types)
 
+            if self.version >= 3:
+                if self.precision == "float64":
+                    flags |= self.FLAG_FLOAT64
+                else:
+                    flags &= ~self.FLAG_FLOAT64
+            elif flags & self.FLAG_FLOAT64:
+                raise ValueError("FLAG_FLOAT64 is only valid for TRJX v3")
+
             self.flags = flags
 
             Nt_placeholder = 0
@@ -195,79 +222,106 @@ class TrajectoryManager:
                 self.f.write(pt.tobytes())
 
     def open_for_read(self):
-
+        """Open TRJ1 or TRJX v2/v3 using memory-mapped frame fields."""
         self.f = open(self.filename_, "rb")
         magic = self.f.read(4)
 
         if magic == self.MAGIC_V1:
-
             self.version = 1
             self.N, self.Nt, self.dt_frame = struct.unpack("iid", self.f.read(16))
             self.flags = self.FLAG_POS
-
-            self.particle_types = np.frombuffer(
-                self.f.read(self.N), dtype=np.uint8
-            )
-
+            self.particle_types = np.frombuffer(self.f.read(self.N), dtype=np.uint8)
             self.offset = self.f.tell()
-            self.fields_per_particle = 3  # xyz
-
-        elif magic == self.MAGIC_VX:
-
-            self.version, self.flags, self.N, self.Nt, self.dt_frame = struct.unpack(
-                "iiiid", self.f.read(24)
+            self.float_dtype = np.dtype("<f4")
+            self.positions = np.memmap(
+                self.filename_, dtype=self.float_dtype, mode="r",
+                offset=self.offset, shape=(self.Nt, self.N, 3)
             )
+            self.velocities = self.masses = self.frame_types = None
+            self.data = self.positions
+            return self
 
-            if not (self.flags & self.FLAG_DYN):
-                self.particle_types = np.frombuffer(
-                    self.f.read(self.N), dtype=np.uint8
-                )
-
-            self.offset = self.f.tell()
-
-            # ---- determine layout ----
-            self.fields_per_particle = 0
-
-            if self.flags & self.FLAG_POS:
-                self.fields_per_particle += 3
-            if self.flags & self.FLAG_VEL:
-                self.fields_per_particle += 3
-            if self.flags & self.FLAG_MASS:
-                self.fields_per_particle += 1
-            if self.flags & self.FLAG_TYPE:
-               self.fields_per_particle += 1
-
-        else:
+        if magic != self.MAGIC_VX:
             raise ValueError("Unknown trajectory format")
 
-        # ---- memmap ----
-        if self.N > 0:
-            self.data = np.memmap(
-                self.filename_,
-                dtype=np.float32,
-                mode="r",
-                offset=self.offset,
-                shape=(self.Nt, self.N, self.fields_per_particle)
-            )
+        self.version, self.flags, self.N, self.Nt, self.dt_frame = struct.unpack(
+            "<iiiid", self.f.read(24)
+        )
+        if self.version not in (2, 3):
+            raise ValueError(f"Unsupported TRJX version {self.version}")
+        if self.flags & self.FLAG_DYN:
+            raise ValueError("Dynamic particle count is not supported by memmap reader")
+        self.particle_types = np.frombuffer(self.f.read(self.N), dtype=np.uint8)
+        self.offset = self.f.tell()
+        self.float_dtype = np.dtype(
+            "<f8" if self.version >= 3 and self.flags & self.FLAG_FLOAT64 else "<f4"
+        )
+        itemsize = self.float_dtype.itemsize
+        stride = self.N * 3 * itemsize
+        if self.flags & self.FLAG_VEL:
+            stride += self.N * 3 * itemsize
+        if self.flags & self.FLAG_MASS:
+            stride += self.N * itemsize
+        if self.flags & self.FLAG_TYPE:
+            stride += self.N
+        raw = np.memmap(
+            self.filename_, dtype=np.uint8, mode="r", offset=self.offset,
+            shape=(self.Nt, stride)
+        )
+        cursor = 0
+        self.positions = self._view_frame_field(raw, cursor, self.float_dtype, (self.N, 3))
+        cursor += self.N * 3 * itemsize
+        self.velocities = None
+        self.masses = None
+        self.frame_types = None
+        if self.flags & self.FLAG_VEL:
+            self.velocities = self._view_frame_field(raw, cursor, self.float_dtype, (self.N, 3))
+            cursor += self.N * 3 * itemsize
+        if self.flags & self.FLAG_MASS:
+            self.masses = self._view_frame_field(raw, cursor, self.float_dtype, (self.N,))
+            cursor += self.N * itemsize
+        if self.flags & self.FLAG_TYPE:
+            self.frame_types = self._view_frame_field(raw, cursor, np.dtype("u1"), (self.N,))
+        self.data = self.positions
+        return self
+
+    @staticmethod
+    def _view_frame_field(raw, byte_offset, dtype, shape_per_frame):
+        """Create a zero-copy view while respecting each frame's byte stride."""
+        dtype = np.dtype(dtype)
+        shape_per_frame = tuple(shape_per_frame)
+        if len(shape_per_frame) == 1:
+            inner_strides = (dtype.itemsize,)
+        elif len(shape_per_frame) == 2:
+            inner_strides = (shape_per_frame[1] * dtype.itemsize, dtype.itemsize)
+        else:
+            raise ValueError("Unsupported trajectory field rank")
+        return np.ndarray(
+            shape=(raw.shape[0],) + shape_per_frame,
+            dtype=dtype,
+            buffer=raw,
+            offset=byte_offset,
+            strides=(raw.strides[0],) + inner_strides,
+        )
 
     def get_frame(self, t, field="pos"):
-        frame = self.data[t]
-        if field == "pos":
-            return frame[:, :3]
-        elif field == "vel" and (self.flags & self.FLAG_VEL):
-            return frame[:, 3:6]
-        elif field == "mass" and (self.flags & self.FLAG_MASS):
-            idx = 6 if (self.flags & self.FLAG_VEL) else 3
-            return frame[:, idx]
-        else:
-            raise ValueError("Field not available")
+        if field in ("pos", "positions", "r"):
+            return self.positions[t]
+        if field in ("vel", "velocities", "v") and self.velocities is not None:
+            return self.velocities[t]
+        if field in ("mass", "masses", "m") and self.masses is not None:
+            return self.masses[t]
+        if field in ("type", "types") and self.frame_types is not None:
+            return self.frame_types[t]
+        raise ValueError("Field not available")
 
     def get_frame_batch(self, indices):
         frames = [self.get_frame(int(t)) for t in indices]
         return np.stack(frames)
 
     def get_frame_jax(self, t):
-        return jnp.asarray(self.get_frame(t), dtype=jnp.float32)
+        # Preserve the stored precision; JAX x64 is enabled by satellitic.constants.
+        return jnp.asarray(self.get_frame(t))
 
     def get_frame_batch_jax(self, indices):
         return jnp.asarray(self.get_frame_batch(indices))
@@ -303,7 +357,8 @@ tm = TrajectoryManager(
     "sim.trj",
     particle_types=types,
     dt_frame=1.0,
-    version=2,
+    version=3,
+    precision="float64",
     flags=(
         TrajectoryManager.FLAG_POS |
         TrajectoryManager.FLAG_VEL |
@@ -315,7 +370,8 @@ tm = TrajectoryManager(
 tm = TrajectoryManager(
     "dyn.trj",
     dt_frame=1.0,
-    version=2,
+    version=3,
+    precision="float64",
     flags=TrajectoryManager.FLAG_POS | TrajectoryManager.FLAG_TYPE,
     dynamic=True
 )
@@ -351,30 +407,49 @@ for i in range(Nmc):
         f = self.f
 
         if self.version == 1:
-            r32 = np.asarray(r, dtype=np.float32)
+            r32 = np.asarray(r, dtype=np.float32, order="C")
             f.write(r32.tobytes())
             self.N_steps_written += 1
             return
 
-        r = np.asarray(r, dtype=np.float32)
+        dtype = self.float_dtype
+        r = np.asarray(r, dtype=dtype, order="C")
+        if r.ndim != 2 or r.shape[1] != 3:
+            raise ValueError("positions must have shape (N, 3)")
 
         if self.flags & self.FLAG_DYN:
             N = r.shape[0]
-            f.write(struct.pack("i", N))
+            f.write(struct.pack("<i", N))
+        else:
+            N = self.N
+            if r.shape[0] != N:
+                raise ValueError(f"Expected {N} particle positions, received {r.shape[0]}")
 
-        f.write(r.tobytes())
+        f.write(r.tobytes(order="C"))
 
         if self.flags & self.FLAG_VEL:
-            v = np.asarray(v, dtype=np.float32)
-            f.write(v.tobytes())
+            if v is None:
+                raise ValueError("Velocity output is enabled but no velocities were supplied")
+            v = np.asarray(v, dtype=dtype, order="C")
+            if v.shape != (N, 3):
+                raise ValueError(f"velocities must have shape ({N}, 3)")
+            f.write(v.tobytes(order="C"))
 
         if self.flags & self.FLAG_MASS:
-            m = np.asarray(m, dtype=np.float32)
-            f.write(m.tobytes())
+            if m is None:
+                raise ValueError("Mass output is enabled but no masses were supplied")
+            m = np.asarray(m, dtype=dtype, order="C")
+            if m.shape != (N,):
+                raise ValueError(f"masses must have shape ({N},)")
+            f.write(m.tobytes(order="C"))
 
         if self.flags & self.FLAG_TYPE:
-            t = np.asarray(types, dtype=np.uint8)
-            f.write(t.tobytes())
+            if types is None:
+                raise ValueError("Per-frame type output is enabled but no types were supplied")
+            t = np.asarray(types, dtype=np.uint8, order="C")
+            if t.shape != (N,):
+                raise ValueError(f"types must have shape ({N},)")
+            f.write(t.tobytes(order="C"))
 
         self.N_steps_written += 1
 
@@ -431,6 +506,7 @@ for i in range(Nmc):
             (self.FLAG_POS, "positions"), (self.FLAG_VEL, "velocities"),
             (self.FLAG_MASS, "masses"), (self.FLAG_TYPE, "per_frame_types"),
             (self.FLAG_DYN, "dynamic_particles"),
+            (self.FLAG_FLOAT64, "float64_fields"),
         ):
             if self.flags & bit:
                 flag_names.append(name)
@@ -441,6 +517,7 @@ for i in range(Nmc):
             "format": "TRJ1" if self.version == 1 else "TRJX",
             "format_version": int(self.version),
             "flags": flag_names,
+            "floating_point_dtype": self.float_dtype.name,
             "particle_count": n_particles,
             "frame_count": int(self.N_steps_written),
             "dt_frame_seconds": float(self.dt_frame),
@@ -522,6 +599,8 @@ for i in range(Nmc):
             elif magic == self.MAGIC_VX:
                 version, flags, N, Nt, dt = struct.unpack("iiiid", f.read(24))
                 dynamic = bool(flags & self.FLAG_DYN)
+                dtype = np.dtype("<f8" if version >= 3 and flags & self.FLAG_FLOAT64 else "<f4")
+                itemsize = dtype.itemsize
                 particle_type = None
                 if not dynamic and N > 0:
                     particle_type = np.frombuffer(
@@ -536,22 +615,22 @@ for i in range(Nmc):
                         N_step = N
 
                     r = np.frombuffer(
-                        f.read(4 * 3 * N_step),
-                        dtype=np.float32
+                        f.read(itemsize * 3 * N_step),
+                        dtype=dtype
                     ).reshape(N_step, 3)
 
                     step = {"r": r}
                     if flags & self.FLAG_VEL:
                         v = np.frombuffer(
-                            f.read(4 * 3 * N_step),
-                            dtype=np.float32
+                            f.read(itemsize * 3 * N_step),
+                            dtype=dtype
                         ).reshape(N_step, 3)
                         step["v"] = v
 
                     if flags & self.FLAG_MASS:
                         m = np.frombuffer(
-                            f.read(4 * N_step),
-                            dtype=np.float32
+                            f.read(itemsize * N_step),
+                            dtype=dtype
                         )
                         step["m"] = m
 
@@ -612,6 +691,8 @@ for i in range(Nmc):
                 header_size += N
 
             # ---- compute stride ----
+            dtype = np.dtype("<f8" if version >= 3 and flags & self.FLAG_FLOAT64 else "<f4")
+            itemsize = dtype.itemsize
             stride = 0
 
             has_vel  = bool(flags & self.FLAG_VEL)
@@ -619,17 +700,17 @@ for i in range(Nmc):
             has_type = bool(flags & self.FLAG_TYPE)
 
             offset_r = stride
-            stride += 3 * 4 * N
+            stride += 3 * itemsize * N
 
             if has_vel:
                 offset_v = stride
-                stride += 3 * 4 * N
+                stride += 3 * itemsize * N
             else:
                 offset_v = None
 
             if has_mass:
                 offset_m = stride
-                stride += 4 * N
+                stride += itemsize * N
             else:
                 offset_m = None
 
@@ -649,19 +730,30 @@ for i in range(Nmc):
             )
 
             # ---- views ----
-            def view_field(offset, dtype, shape_per_step):
+            def view_field(offset, field_dtype, shape_per_step):
                 if offset is None:
                     return None
-                byte_count = np.dtype(dtype).itemsize * np.prod(shape_per_step)
-                sub = raw[:, offset:offset + byte_count]
-                return sub.view(dtype).reshape((Nt,) + shape_per_step)
+                field_dtype = np.dtype(field_dtype)
+                shape_per_step = tuple(shape_per_step)
+                if len(shape_per_step) == 1:
+                    inner_strides = (field_dtype.itemsize,)
+                else:
+                    inner_strides = (shape_per_step[1] * field_dtype.itemsize,
+                                     field_dtype.itemsize)
+                return np.ndarray(
+                    shape=(Nt,) + shape_per_step,
+                    dtype=field_dtype,
+                    buffer=raw,
+                    offset=offset,
+                    strides=(raw.strides[0],) + inner_strides,
+                )
 
             result = {}
-            result["r"] = view_field(offset_r, np.float32, (N, 3))
+            result["r"] = view_field(offset_r, dtype, (N, 3))
             if has_vel:
-                result["v"] = view_field(offset_v, np.float32, (N, 3))
+                result["v"] = view_field(offset_v, dtype, (N, 3))
             if has_mass:
-                result["m"] = view_field(offset_m, np.float32, (N,))
+                result["m"] = view_field(offset_m, dtype, (N,))
             if has_type:
                 result["type"] = view_field(offset_t, np.uint8, (N,))
 
@@ -674,6 +766,8 @@ for i in range(Nmc):
 
 
 def read_tles(filename):
+    """Read TLE records; requires the optional ``sgp4`` extra."""
+    from sgp4.api import Satrec
     sats = []
     with open(filename) as f:
         lines = f.readlines()
@@ -688,6 +782,8 @@ def read_tles(filename):
     return sats
 
 def tle_to_state(name,sat, epoch):
+    """Propagate a TLE; requires the optional ``sgp4`` extra."""
+    from sgp4.conveniences import jday_datetime
     jd, fr = jday_datetime(epoch)
     e, r, v = sat.sgp4(jd, fr)
 

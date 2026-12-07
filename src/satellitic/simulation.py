@@ -583,7 +583,9 @@ def newtonian_simulator( \
         writer = TrajectoryManager(
             trajectory_filename,
             particle_types=run_system.get_particle_types(),
-            dt_frame=dt*steps_per_frame
+            dt_frame=dt*steps_per_frame,
+            version=3,
+            precision=run_parameters.get("trajectory precision", run_parameters.get("trajectory_precision", "float64")),
         )
         writer.write_cdp(run_system)
 
@@ -912,7 +914,7 @@ def jax_simulator( \
                 trajectory_filename     ,
                 particle_types = run_system.get_particle_types() ,
                 dt_frame = dt * steps_per_frame ,
-                version  = 2 ,
+                version  = 3 , precision = params.get("trajectory precision", params.get("trajectory_precision", "float64")),
                 flags = iFlag ,
                 dynamic = params.get('debris',False)
             )

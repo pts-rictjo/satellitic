@@ -26,6 +26,7 @@ def propagate_tles_to_epoch(tles: List[Tuple[str,str,str]], epoch_dt: datetime.d
       - vel_teme_km_s: ndarray (N,3)
       - satrecs: list of Satrec objects
     """
+    from sgp4.api import Satrec, jday
     names = []
     pos_list = []
     vel_list = []
