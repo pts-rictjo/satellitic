@@ -237,5 +237,13 @@ A reproducible major-body point-mass topology can be initialized from
 JPL Horizons at a TDB epoch (J2000.0 by default). The state vectors are
 geometric, SSB-relative ICRF vectors. Use `coordinate_frame="ssb_icrf"`
 to preserve them without a centre-of-mass velocity correction. See
+
+### Important provenance note
+
+Horizons API currently does not expose a parameter for pinning a request to
+DE440 or DE441. Initial state vectors are fetched from the service-selected
+solution and the sidecar records that fact. The packaged gravitational
+parameters are sourced from JPL's DE440 GM table. Use a local DE440 SPK reader
+if strict kernel-pinned reproducibility is required.
 [`docs/solar_system_ephemeris.md`](docs/solar_system_ephemeris.md) and
 [`examples/solar_system_j2000.py`](examples/solar_system_j2000.py).
