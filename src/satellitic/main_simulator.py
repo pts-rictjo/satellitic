@@ -11,7 +11,8 @@ the full-system centre-of-mass velocity after satellite populations have
 been attached. In legacy missing-velocity mode, the builder first performs
 the historical celestial-only barycentric correction, before satellites
 inherit their parent velocities. The axes are inertial and are not rotated
-or continuously recentered.
+or continuously recentered. ``ssb_icrf`` is the strict no-transform mode for
+initial states imported in the Solar-System-Barycentric ICRF frame.
 
 The optional sphere/box describes the simulation domain only. It does not
 truncate Newtonian gravity or alter propagation.
@@ -107,16 +108,20 @@ def _set_simulation_frame(run_system, domain=None, coordinate_frame="barycentric
         origin_name = str(names[i0])
         origin_position = r0
         origin_velocity = v0
-    elif coordinate_frame == "inertial":
+    elif coordinate_frame in {"inertial", "ssb_icrf"}:
+        # ``ssb_icrf`` is intentionally a strict no-op: Horizons state vectors
+        # already use the SSB origin and ICRF axes.  Do not subtract a COM
+        # velocity or translate positions, otherwise the imported ephemeris
+        # would no longer be directly comparable with the source.
         run_system.r_ = r.copy()
         run_system.v_ = v.copy()
         origin_index = -1
-        origin_name = "inertial_origin"
+        origin_name = "solar_system_barycenter" if coordinate_frame == "ssb_icrf" else "inertial_origin"
         origin_position = np.zeros(3)
         origin_velocity = np.zeros(3)
     else:
         raise ValueError(
-            "coordinate_frame must be 'barycentric', 'most_massive', or 'inertial'"
+            "coordinate_frame must be 'barycentric', 'most_massive', 'inertial', or 'ssb_icrf'"
         )
 
     shape = "unbounded"
@@ -285,7 +290,7 @@ def main_simulator(
         and a fixed inertial-frame spin_axis (legacy J2 remains supported).
       * initial_conditions: per-body position_m and velocity_m_s vectors
       * initial_velocity_mode: 'legacy' (default) or 'parent_tangent'
-      * coordinate_frame: 'barycentric' (default), 'most_massive', or 'inertial'
+      * coordinate_frame: 'barycentric' (default), 'most_massive', 'inertial', or 'ssb_icrf'
 
     Omitted definitions inherit the built-in Solar-system preset. The builder
     resolves all overrides before the phase state is passed to JAX.
@@ -309,8 +314,8 @@ def main_simulator(
     coordinate_frame = rp.pop("coordinate_frame", coordinate_frame)
     if initial_velocity_mode not in {"legacy", "parent_tangent"}:
         raise ValueError("initial_velocity_mode must be 'legacy' or 'parent_tangent'")
-    if coordinate_frame not in {"barycentric", "most_massive", "inertial"}:
-        raise ValueError("coordinate_frame must be 'barycentric', 'most_massive', or 'inertial'")
+    if coordinate_frame not in {"barycentric", "most_massive", "inertial", "ssb_icrf"}:
+        raise ValueError("coordinate_frame must be 'barycentric', 'most_massive', 'inertial', or 'ssb_icrf'")
     # Retain the selected modes in the ledger sidecar for reproducibility.
     rp["initial_velocity_mode"] = initial_velocity_mode
     rp["coordinate_frame"] = coordinate_frame
