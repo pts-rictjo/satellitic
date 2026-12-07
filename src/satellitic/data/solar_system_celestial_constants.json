@@ -1,0 +1,20 @@
+{
+  "schema": "satellitic.solar_system_celestial_constants",
+  "schema_version": 1,
+  "source": "JPL Solar System Dynamics Astrodynamic Parameters; DE440 planetary-system GM table",
+  "G_m3_kg_s2": 6.67430e-11,
+  "units": {"mu": "m^3/s^2", "radius": "m"},
+  "bodies": {
+    "Sun": {"mu_m3_s2": 1.3271244004127942e20, "radius_m": 695700000.0},
+    "Mercury": {"mu_m3_s2": 2.2031868551e13, "radius_m": 2440530.0},
+    "Venus": {"mu_m3_s2": 3.2485859200e14, "radius_m": 6051800.0},
+    "Earth": {"mu_m3_s2": 3.98600435507e14, "radius_m": 6378136.6},
+    "Moon": {"mu_m3_s2": 4.902800118e12, "radius_m": 1737400.0},
+    "MarsSystem": {"mu_m3_s2": 4.2828375816e13, "radius_m": 3396190.0},
+    "JupiterSystem": {"mu_m3_s2": 1.2671276410e17, "radius_m": 71492000.0},
+    "SaturnSystem": {"mu_m3_s2": 3.79405848418e16, "radius_m": 60268000.0},
+    "UranusSystem": {"mu_m3_s2": 5.7945564e15, "radius_m": 25559000.0},
+    "NeptuneSystem": {"mu_m3_s2": 6.83652710058e15, "radius_m": 24764000.0},
+    "PlutoSystem": {"mu_m3_s2": 9.755e11, "radius_m": 1188300.0}
+  }
+}

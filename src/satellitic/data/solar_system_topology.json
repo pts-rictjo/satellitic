@@ -1,0 +1,26 @@
+{
+  "schema": "satellitic.solar_system_topology",
+  "schema_version": 1,
+  "name": "JPL major-body solar system",
+  "description": "Point-mass baseline using JPL Horizons geometric SSB-relative states. Earth and Moon are represented separately; the other planetary systems use their system barycentres.",
+  "reference": {
+    "origin": "SOLAR_SYSTEM_BARYCENTER",
+    "frame": "ICRF",
+    "time_scale": "TDB",
+    "position_unit": "m",
+    "velocity_unit": "m/s"
+  },
+  "bodies": {
+    "Sun": {"type": "Star", "parent": null, "gravity_source": true, "constants_ref": "Sun", "ephemeris": {"target": "10"}},
+    "Mercury": {"type": "Planet", "parent": "Sun", "gravity_source": true, "constants_ref": "Mercury", "ephemeris": {"target": "1"}},
+    "Venus": {"type": "Planet", "parent": "Sun", "gravity_source": true, "constants_ref": "Venus", "ephemeris": {"target": "2"}},
+    "Earth": {"type": "Planet", "parent": "Sun", "gravity_source": true, "constants_ref": "Earth", "ephemeris": {"target": "399"}},
+    "Moon": {"type": "Moon", "parent": "Earth", "gravity_source": true, "constants_ref": "Moon", "ephemeris": {"target": "301"}},
+    "MarsSystem": {"type": "Planet", "parent": "Sun", "gravity_source": true, "constants_ref": "MarsSystem", "ephemeris": {"target": "4"}},
+    "JupiterSystem": {"type": "Planet", "parent": "Sun", "gravity_source": true, "constants_ref": "JupiterSystem", "ephemeris": {"target": "5"}},
+    "SaturnSystem": {"type": "Planet", "parent": "Sun", "gravity_source": true, "constants_ref": "SaturnSystem", "ephemeris": {"target": "6"}},
+    "UranusSystem": {"type": "Planet", "parent": "Sun", "gravity_source": true, "constants_ref": "UranusSystem", "ephemeris": {"target": "7"}},
+    "NeptuneSystem": {"type": "Planet", "parent": "Sun", "gravity_source": true, "constants_ref": "NeptuneSystem", "ephemeris": {"target": "8"}},
+    "PlutoSystem": {"type": "Other", "parent": "Sun", "gravity_source": true, "constants_ref": "PlutoSystem", "ephemeris": {"target": "9"}}
+  }
+}
