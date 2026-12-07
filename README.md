@@ -4,7 +4,13 @@ A collection of tools for satellite assessments
 [![License](https://img.shields.io/github/license/Qiskit/qiskit.svg?)](https://opensource.org/licenses/Apache-2.0)
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/satellitic?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/satellitic)
 
-Take note that while this package aims to introduce simulation methods many of the derived statistical properties does not require full simulations. The reason is that satellite movements are well modelled by assuming that they are ergodic. Thus time averages are equal to ensemble averages.
+The simulator is designed as a first-class application for the efficient generation of satellite trajectories, providing a dynamical foundation for a wide range of applications, including interference analysis scenarios.
+
+By generating representative trajectories, the simulator enables the evaluation of time-dependent geometric and statistical properties of satellite systems. These trajectories can be used to investigate satellite visibility, interference conditions, aggregate power flux density and other quantities relevant to radiocommunication studies.
+
+Not every statistical quantity necessarily requires extensive trajectory propagation. Depending on the orbital configuration and the assumptions made about the satellite population, some properties can be derived analytically or estimated through statistical sampling. Such methods can complement trajectory-based analysis and help reduce computational requirements.
+
+A visualisation tool for these trajectories can be found here [satviz](https://github.com/pts-rictjo/satviz) which is also distributed as a nodejs application [npm satviz](https://www.npmjs.com/package/satviz).
 
 ## Install
 Install the package using :
