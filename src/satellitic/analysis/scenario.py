@@ -1,0 +1,183 @@
+"""Typed JSON input models for scenarios and study recipes (bootstrap v2)."""
+from __future__ import annotations
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+import json, math
+
+class ScenarioError(ValueError):
+    pass
+
+def _read_json(source):
+    if isinstance(source, Mapping):
+        return dict(source), None
+    path = Path(source).expanduser().resolve()
+    with path.open('r', encoding='utf-8') as f: obj = json.load(f)
+    if not isinstance(obj, dict): raise ScenarioError(f'Expected JSON object in {path}')
+    return obj, path
+
+def _number(x, path):
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x)):
+        raise ScenarioError(f'{path} must be a finite number')
+    return float(x)
+
+@dataclass(frozen=True)
+class GroundPoint:
+    id: str
+    longitude_deg: float
+    latitude_deg: float
+    height_m: float = 0.0
+    receiver_station_ids: tuple[str, ...] = ()
+    allowed: bool = True
+
+@dataclass(frozen=True)
+class BodyOrientation:
+    spin_axis_inertial: tuple[float, float, float]
+    angular_rate_rad_s: float
+    prime_meridian_angle_rad: float
+
+@dataclass(frozen=True)
+class AnalysisScenario:
+    raw: dict[str, Any]
+    source_path: Path | None
+    name: str
+    trajectory_path: Path
+    metadata_path: Path
+    ledger_path: Path
+    primary_body: str
+    reference_radius_m: float
+    orientation: BodyOrientation
+    satellite_parent: str
+    satellite_ids: tuple[str, ...]
+    ground_points: tuple[GroundPoint, ...]
+    stations: dict[str, dict[str, Any]]
+    satellite_station_assignments: dict[str, tuple[str, ...]]
+    satellite_allowed_ground_points: dict[str, tuple[str, ...]]
+    pointing_overrides: tuple[dict[str, Any], ...]
+
+    @classmethod
+    def from_json(cls, source):
+        raw, source_path = _read_json(source)
+        if raw.get('schema') != 'satellitic.scenario' or raw.get('schema_version') != 1:
+            raise ScenarioError("Expected schema='satellitic.scenario', schema_version=1")
+        base = source_path.parent if source_path else Path.cwd()
+        sim, env, selection = raw.get('simulation', {}), raw.get('environment', {}), raw.get('selection', {})
+        if not sim.get('trajectory'): raise ScenarioError('simulation.trajectory is required')
+        trajectory = (base / sim['trajectory']).resolve()
+        metadata = ((base / sim['metadata']).resolve() if sim.get('metadata') else trajectory.with_suffix('.meta.json'))
+        ledger = ((base / sim['ledger']).resolve() if sim.get('ledger') else trajectory.with_suffix('.ledger.json'))
+        body = str(env.get('primary_body', '')).strip()
+        if not body: raise ScenarioError('environment.primary_body is required')
+        if env.get('body_shape', 'sphere') != 'sphere':
+            raise ScenarioError("Bootstrap v2 currently supports body_shape='sphere'")
+        radius = _number(env.get('reference_radius_m'), 'environment.reference_radius_m')
+        if radius <= 0: raise ScenarioError('reference_radius_m must be > 0')
+        ori = env.get('body_orientation') or {}
+        if ori.get('model') != 'uniform_rotation':
+            raise ScenarioError("environment.body_orientation.model must be 'uniform_rotation'")
+        axis = tuple(_number(v, 'body_orientation.spin_axis_inertial') for v in ori.get('spin_axis_inertial', []))
+        if len(axis) != 3: raise ScenarioError('spin_axis_inertial must have 3 components')
+        norm = math.sqrt(sum(v*v for v in axis))
+        if norm <= 0: raise ScenarioError('spin_axis_inertial cannot be zero')
+        axis = tuple(v/norm for v in axis)
+        orientation = BodyOrientation(axis,
+            _number(ori.get('angular_rate_rad_s'), 'body_orientation.angular_rate_rad_s'),
+            _number(ori.get('prime_meridian_angle_rad'), 'body_orientation.prime_meridian_angle_rad'))
+        sat_ids = tuple(str(x) for x in selection.get('satellite_ids', []))
+        if len(set(sat_ids)) != len(sat_ids): raise ScenarioError('Duplicate satellite_ids')
+        stations = raw.get('stations', {})
+        if not isinstance(stations, dict): raise ScenarioError('stations must be an object keyed by ID')
+        points, seen = [], set()
+        for i, p in enumerate(raw.get('ground_points', [])):
+            pid = str(p.get('id', '')).strip()
+            if not pid or pid in seen: raise ScenarioError(f'ground_points[{i}] has empty/duplicate id')
+            seen.add(pid)
+            lon = _number(p.get('longitude_deg'), f'ground_points[{i}].longitude_deg')
+            lat = _number(p.get('latitude_deg'), f'ground_points[{i}].latitude_deg')
+            h = _number(p.get('height_m', 0.0), f'ground_points[{i}].height_m')
+            if not -180 <= lon <= 180 or not -90 <= lat <= 90: raise ScenarioError(f'{pid}: invalid lon/lat')
+            if radius + h <= 0: raise ScenarioError(f'{pid}: radius + height must be positive')
+            rx = tuple(str(x) for x in p.get('receiver_station_ids', p.get('stations', [])))
+            unknown = set(rx) - set(stations)
+            if unknown: raise ScenarioError(f'{pid}: unknown receiver station IDs {sorted(unknown)}')
+            points.append(GroundPoint(pid, lon, lat, h, rx, bool(p.get('allowed', True))))
+        assignments = {str(k): tuple(str(x) for x in (v if isinstance(v, list) else [v]))
+                       for k, v in raw.get('satellite_station_assignments', {}).items()}
+        for sat, txs in assignments.items():
+            if len(txs) == 0: raise ScenarioError(f'{sat}: empty transmitter assignment')
+            unknown = set(txs) - set(stations)
+            if unknown: raise ScenarioError(f'{sat}: unknown transmitter station IDs {sorted(unknown)}')
+            for tx in txs:
+                if not isinstance(stations[tx].get('transmitter'), dict):
+                    raise ScenarioError(f'{tx}: transmitter properties are required')
+        allowed = {str(k): tuple(str(x) for x in v)
+                   for k, v in raw.get('satellite_allowed_ground_points', {}).items()}
+        pointing_overrides = tuple(raw.get('pointing_overrides', []))
+        for oi, override in enumerate(pointing_overrides):
+            if not isinstance(override, dict) or not override.get('station_ids') or not isinstance(override.get('pointing'), dict):
+                raise ScenarioError(f'pointing_overrides[{oi}] requires station_ids and pointing')
+            unknown = set(map(str, override['station_ids'])) - set(stations)
+            if unknown: raise ScenarioError(f'pointing_overrides[{oi}] unknown station IDs {sorted(unknown)}')
+        point_ids = {p.id for p in points}
+        for sat, ids in allowed.items():
+            unknown = set(ids) - point_ids
+            if unknown: raise ScenarioError(f'{sat}: unknown allowed ground points {sorted(unknown)}')
+        return cls(raw, source_path, str((raw.get('scenario') or {}).get('name', 'unnamed')),
+                   trajectory, metadata, ledger, body, radius, orientation,
+                   str(selection.get('satellite_parent', body)), sat_ids,
+                   tuple(points), stations, assignments, allowed, pointing_overrides)
+
+    def effective_pointing(self, station_id: str, study=None):
+        """Resolve base pointing, then scenario override, then study override."""
+        if station_id not in self.stations:
+            raise ScenarioError(f'Unknown station ID {station_id!r}')
+        antenna = self.stations[station_id].get('antenna', {}) or {}
+        base = antenna.get('pointing', antenna.get('boresight'))
+        result = None if base is None else dict(base)
+        for overrides in (self.pointing_overrides,
+                          () if study is None else study.pointing_overrides):
+            for override in overrides:
+                if station_id in map(str, override.get('station_ids', [])):
+                    result = dict(override['pointing'])
+        return result
+
+@dataclass(frozen=True)
+class StudyRecipe:
+    raw: dict[str, Any]
+    source_path: Path | None
+    name: str
+    chunk_frames: int
+    seed: int
+    service_elevation_min_deg: float
+    victim_visibility_min_deg: float
+    realizations: int
+    assignment_sampling: str
+    max_position_quantization_m: float
+    pointing_overrides: tuple[dict[str, Any], ...]
+
+    @classmethod
+    def from_json(cls, source):
+        raw, path = _read_json(source)
+        if raw.get('schema') != 'satellitic.study' or raw.get('schema_version') != 1:
+            raise ScenarioError("Expected schema='satellitic.study', schema_version=1")
+        study, execution = raw.get('study', {}), raw.get('execution', {})
+        vis = raw.get('visibility', {})
+        chunk, seed = execution.get('chunk_frames', 128), execution.get('seed', 0)
+        mc = execution.get('realizations', 100)
+        if isinstance(chunk, bool) or not isinstance(chunk, int) or chunk < 1: raise ScenarioError('chunk_frames must be positive integer')
+        if isinstance(seed, bool) or not isinstance(seed, int): raise ScenarioError('seed must be integer')
+        if isinstance(mc, bool) or not isinstance(mc, int) or mc < 1: raise ScenarioError('realizations must be positive integer')
+        sampling = execution.get('assignment_sampling', 'per_frame')
+        max_quant = _number((raw.get('geometry') or {}).get('max_position_quantization_m', 1.0),
+                            'geometry.max_position_quantization_m')
+        if max_quant <= 0: raise ScenarioError('geometry.max_position_quantization_m must be > 0')
+        pointing_overrides = tuple(raw.get('pointing_overrides', []))
+        for oi, override in enumerate(pointing_overrides):
+            if not isinstance(override, dict) or not override.get('station_ids') or not isinstance(override.get('pointing'), dict):
+                raise ScenarioError(f'pointing_overrides[{oi}] requires station_ids and pointing')
+        if sampling != 'per_frame': raise ScenarioError("Bootstrap v2 supports assignment_sampling='per_frame'")
+        service = _number(vis.get('service_elevation_min_deg'), 'visibility.service_elevation_min_deg')
+        victim = _number(vis.get('victim_visibility_min_deg', 0.0), 'visibility.victim_visibility_min_deg')
+        if not -90 <= service <= 90 or not -90 <= victim <= 90: raise ScenarioError('Elevation limits must be in [-90,90] degrees')
+        return cls(raw, path, str(study.get('name', study.get('id', 'unnamed'))), chunk, seed,
+                   service, victim, mc, sampling, max_quant, pointing_overrides)
