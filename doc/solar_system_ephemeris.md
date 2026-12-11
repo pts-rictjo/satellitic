@@ -107,3 +107,13 @@ mapping of simulated body names to SI position/velocity vectors and the final
 TDB Julian Date. It returns per-body residual vectors and Euclidean error
 magnitudes. The caller chooses which bodies to compare; attached artificial
 satellites are not part of the standard major-body topology.
+
+## Planet-profile hand-off to analysis
+
+A single-planet profile can be loaded with `load_planet_profile`. The returned
+`SolarSystemDefinition` is used unchanged by `main_simulator` through
+`**profile.build_kwargs()`. For the trajectory-driven analysis scenario, use
+`profile.analysis_environment()` to obtain `primary_body`,
+`reference_radius_m`, and the `body_orientation` block from the same celestial
+constants. The prime-meridian angle is not derivable from the spin axis alone;
+supply the value appropriate to the analysis epoch and longitude convention.
