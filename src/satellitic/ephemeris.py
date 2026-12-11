@@ -46,6 +46,57 @@ class SolarSystemDefinition:
     universe_constants: dict[str, float]
     metadata: dict[str, Any]
 
+    def analysis_environment(
+        self,
+        primary_body: str | None = None,
+        *,
+        prime_meridian_angle_rad: float = 0.0,
+    ) -> dict[str, Any]:
+        """Return the planet-specific ``environment`` block for analysis JSON.
+
+        The spin axis is copied from the same celestial-constants definition used
+        by the dynamics model.  The prime-meridian angle is an analysis epoch
+        convention and is therefore supplied explicitly (default 0 rad); it is
+        not inferred from a pole direction or from the Horizons state vector.
+        """
+        if primary_body is None:
+            if len(self.celestial_constants) != 1:
+                raise ValueError(
+                    "primary_body is required when the definition contains more than one body"
+                )
+            primary_body = next(iter(self.celestial_constants))
+        if primary_body not in self.celestial_constants:
+            raise KeyError(f"No celestial constants for primary body {primary_body!r}")
+        constants = self.celestial_constants[primary_body]
+        radius = constants.get("radius_m")
+        spin_axis = constants.get("spin_axis")
+        rotation_rate = constants.get("rotation_rate_rad_s")
+        if radius is None or spin_axis is None or rotation_rate is None:
+            raise ValueError(
+                f"Profile for {primary_body!r} must define radius_m, spin_axis, "
+                "and rotation_rate_rad_s to configure analysis orientation"
+            )
+        axis = [float(value) for value in spin_axis]
+        if len(axis) != 3 or not all(math.isfinite(value) for value in axis):
+            raise ValueError(f"Invalid spin_axis for {primary_body!r}")
+        norm = math.sqrt(sum(value * value for value in axis))
+        if norm <= 0.0:
+            raise ValueError(f"spin_axis for {primary_body!r} cannot be zero")
+        prime = float(prime_meridian_angle_rad)
+        if not math.isfinite(prime):
+            raise ValueError("prime_meridian_angle_rad must be finite")
+        return {
+            "primary_body": primary_body,
+            "body_shape": "sphere",
+            "reference_radius_m": float(radius),
+            "body_orientation": {
+                "model": "uniform_rotation",
+                "spin_axis_inertial": [value / norm for value in axis],
+                "angular_rate_rad_s": float(rotation_rate),
+                "prime_meridian_angle_rad": prime,
+            },
+        }
+
     def build_kwargs(self) -> dict[str, Any]:
         """Return keyword arguments accepted by ``builder.build_simulation``."""
         return {
