@@ -117,3 +117,75 @@ def test_float64_mixed_fields_with_odd_particle_count_and_frame_types(tmp_path):
     memmap_result, _, _, _, _ = reader.read_trj_memmap_v2(str(path))
     np.testing.assert_array_equal(memmap_result["r"][1], positions + 1)
     np.testing.assert_array_equal(memmap_result["type"][1], frame_types)
+
+
+
+def test_trjx_batched_writer_is_byte_identical_to_frame_writer(tmp_path):
+    n_frames, n_particles = 5, 3
+    flags = (
+        TrajectoryManager.FLAG_POS | TrajectoryManager.FLAG_VEL |
+        TrajectoryManager.FLAG_MASS | TrajectoryManager.FLAG_TYPE
+    )
+    positions = np.arange(n_frames * n_particles * 3, dtype=np.float64).reshape(
+        n_frames, n_particles, 3
+    ) + 1.25e11
+    velocities = positions / 1.0e7
+    masses = np.array([1.5, 2.5, 3.5], dtype=np.float64)
+    frame_types = np.tile(np.array([1, 3, 5], dtype=np.uint8), (n_frames, 1))
+
+    common = dict(
+        particle_types=np.array([1, 3, 5], dtype=np.uint8),
+        particle_names=["Earth", "SAT-1", "SAT-2"],
+        dt_frame=12.5,
+        version=3,
+        precision="float64",
+        flags=flags,
+    )
+    repeated_path = tmp_path / "repeated.trj"
+    repeated = TrajectoryManager(str(repeated_path), **common)
+    for i in range(n_frames):
+        repeated.write_step(
+            positions[i], velocities[i], masses, frame_types[i]
+        )
+    repeated.close()
+
+    batch_path = tmp_path / "batch.trj"
+    batched = TrajectoryManager(str(batch_path), **common)
+    batched.write_batch(positions, velocities, masses, frame_types)
+    batched.close()
+
+    assert repeated_path.read_bytes() == batch_path.read_bytes()
+
+    reader = TrajectoryManager(str(batch_path))
+    reader.open_for_read()
+    assert reader.Nt == n_frames
+    for i in range(n_frames):
+        np.testing.assert_array_equal(reader.get_frame(i), positions[i])
+        np.testing.assert_array_equal(reader.get_frame(i, "vel"), velocities[i])
+        np.testing.assert_array_equal(reader.get_frame(i, "mass"), masses)
+        np.testing.assert_array_equal(reader.get_frame(i, "type"), frame_types[i])
+
+
+def test_trjx_batched_writer_supports_positions_only_float32(tmp_path):
+    n_frames, n_particles = 3, 2
+    positions = np.arange(n_frames * n_particles * 3, dtype=np.float64).reshape(
+        n_frames, n_particles, 3
+    )
+    common = dict(
+        particle_types=np.array([1, 3], dtype=np.uint8),
+        dt_frame=1.0,
+        version=3,
+        precision="float32",
+        flags=TrajectoryManager.FLAG_POS,
+    )
+    repeated_path = tmp_path / "positions_repeated.trj"
+    repeated = TrajectoryManager(str(repeated_path), **common)
+    for frame in positions:
+        repeated.write_step(frame)
+    repeated.close()
+
+    batch_path = tmp_path / "positions_batch.trj"
+    batched = TrajectoryManager(str(batch_path), **common)
+    batched.write_batch(positions)
+    batched.close()
+    assert repeated_path.read_bytes() == batch_path.read_bytes()
