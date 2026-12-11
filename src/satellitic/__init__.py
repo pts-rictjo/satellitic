@@ -1,7 +1,7 @@
 """Public package interface for Satellitic."""
 
 name = "satellitic"
-__version__ = "0.1.42"
+__version__ = "0.2.0"
 
 from .ephemeris import (
     SolarSystemDefinition,
