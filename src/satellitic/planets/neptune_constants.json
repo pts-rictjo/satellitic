@@ -1,0 +1,33 @@
+{
+  "schema": "satellitic.celestial_constants",
+  "schema_version": 1,
+  "source": "Representative published low-degree gravity coefficients",
+  "G_m3_kg_s2": 6.6743e-11,
+  "units": {
+    "mu": "m^3/s^2",
+    "radius": "m",
+    "rotation_rate": "rad/s"
+  },
+  "bodies": {
+    "Neptune": {
+      "mu_m3_s2": 6835099970000000.0,
+      "radius_m": 24764000.0,
+      "J2": 0.00341,
+      "zonal_harmonics": {
+        "2": 0.00341,
+        "4": -3.5e-05
+      },
+      "spin_axis": [
+        0.35588325685864897,
+        -0.6326232961330794,
+        0.6878480011437111
+      ],
+      "pole_ra_deg_j2000": 299.36,
+      "pole_dec_deg_j2000": 43.46,
+      "rotation_period_s": 57996.0,
+      "rotation_rate_rad_s": 0.00010833825276190748,
+      "gravity_model": "axisymmetric_zonal",
+      "gravity_model_note": "J2 and J4 only; values are less tightly constrained than Earth/Jupiter/Saturn."
+    }
+  }
+}

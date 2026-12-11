@@ -1,0 +1,26 @@
+{
+  "schema": "satellitic.solar_system_topology",
+  "schema_version": 1,
+  "name": "Saturn planetary-centre model",
+  "description": "Standalone Saturn centre, not the Saturn system barycentre. Horizons state is queried relative to the Solar System Barycenter.",
+  "reference": {
+    "origin": "SOLAR_SYSTEM_BARYCENTER",
+    "frame": "ICRF",
+    "time_scale": "TDB",
+    "position_unit": "m",
+    "velocity_unit": "m/s",
+    "pole_epoch": "J2000.0"
+  },
+  "bodies": {
+    "Saturn": {
+      "type": "Planet",
+      "parent": null,
+      "gravity_source": true,
+      "constants_ref": "Saturn",
+      "ephemeris": {
+        "target": "699"
+      },
+      "j2_source": null
+    }
+  }
+}

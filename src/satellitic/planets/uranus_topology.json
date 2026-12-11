@@ -1,0 +1,26 @@
+{
+  "schema": "satellitic.solar_system_topology",
+  "schema_version": 1,
+  "name": "Uranus planetary-centre model",
+  "description": "Standalone Uranus centre, not the Uranus system barycentre. Horizons state is queried relative to the Solar System Barycenter.",
+  "reference": {
+    "origin": "SOLAR_SYSTEM_BARYCENTER",
+    "frame": "ICRF",
+    "time_scale": "TDB",
+    "position_unit": "m",
+    "velocity_unit": "m/s",
+    "pole_epoch": "J2000.0"
+  },
+  "bodies": {
+    "Uranus": {
+      "type": "Planet",
+      "parent": null,
+      "gravity_source": true,
+      "constants_ref": "Uranus",
+      "ephemeris": {
+        "target": "799"
+      },
+      "j2_source": null
+    }
+  }
+}

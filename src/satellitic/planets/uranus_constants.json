@@ -1,0 +1,33 @@
+{
+  "schema": "satellitic.celestial_constants",
+  "schema_version": 1,
+  "source": "Representative published low-degree gravity coefficients",
+  "G_m3_kg_s2": 6.6743e-11,
+  "units": {
+    "mu": "m^3/s^2",
+    "radius": "m",
+    "rotation_rate": "rad/s"
+  },
+  "bodies": {
+    "Uranus": {
+      "mu_m3_s2": 5793951300000000.0,
+      "radius_m": 25559000.0,
+      "J2": 0.0033435,
+      "zonal_harmonics": {
+        "2": 0.0033435,
+        "4": -2.89e-05
+      },
+      "spin_axis": [
+        -0.21199958153779855,
+        -0.9415591572895124,
+        -0.2617680858165514
+      ],
+      "pole_ra_deg_j2000": 257.311,
+      "pole_dec_deg_j2000": -15.175,
+      "rotation_period_s": -62063.712,
+      "rotation_rate_rad_s": -0.00010123766537166817,
+      "gravity_model": "axisymmetric_zonal",
+      "gravity_model_note": "J2 and J4 only; values are less tightly constrained than Earth/Jupiter/Saturn."
+    }
+  }
+}

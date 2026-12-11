@@ -1,0 +1,35 @@
+{
+  "schema": "satellitic.celestial_constants",
+  "schema_version": 1,
+  "source": "Cassini Grand Finale gravity solution, Iess et al. (2019), unnormalised zonals",
+  "G_m3_kg_s2": 6.6743e-11,
+  "units": {
+    "mu": "m^3/s^2",
+    "radius": "m",
+    "rotation_rate": "rad/s"
+  },
+  "bodies": {
+    "Saturn": {
+      "mu_m3_s2": 3.793120623e+16,
+      "radius_m": 60268000.0,
+      "J2": 0.016290573,
+      "zonal_harmonics": {
+        "2": 0.016290573,
+        "3": 5.9e-08,
+        "4": -0.000935314,
+        "6": 8.614e-05
+      },
+      "spin_axis": [
+        0.0854788318610717,
+        0.0732357578775289,
+        0.9936447519469775
+      ],
+      "pole_ra_deg_j2000": 40.589,
+      "pole_dec_deg_j2000": 83.537,
+      "rotation_period_s": 38362.464,
+      "rotation_rate_rad_s": 0.0001637847169352726,
+      "gravity_model": "axisymmetric_zonal",
+      "gravity_model_note": "Representative Cassini zonals; the published J2 includes a constant tidal contribution."
+    }
+  }
+}

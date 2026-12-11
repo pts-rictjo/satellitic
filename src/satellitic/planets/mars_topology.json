@@ -1,0 +1,26 @@
+{
+  "schema": "satellitic.solar_system_topology",
+  "schema_version": 1,
+  "name": "Mars planetary-centre model",
+  "description": "Standalone Mars centre, not the Mars system barycentre. Horizons state is queried relative to the Solar System Barycenter.",
+  "reference": {
+    "origin": "SOLAR_SYSTEM_BARYCENTER",
+    "frame": "ICRF",
+    "time_scale": "TDB",
+    "position_unit": "m",
+    "velocity_unit": "m/s",
+    "pole_epoch": "J2000.0"
+  },
+  "bodies": {
+    "Mars": {
+      "type": "Planet",
+      "parent": null,
+      "gravity_source": true,
+      "constants_ref": "Mars",
+      "ephemeris": {
+        "target": "499"
+      },
+      "j2_source": null
+    }
+  }
+}

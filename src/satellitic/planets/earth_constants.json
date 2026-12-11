@@ -1,0 +1,34 @@
+{
+  "schema": "satellitic.celestial_constants",
+  "schema_version": 1,
+  "source": "EGM2008-compatible representative zonals (J2-J4)",
+  "G_m3_kg_s2": 6.6743e-11,
+  "units": {
+    "mu": "m^3/s^2",
+    "radius": "m",
+    "rotation_rate": "rad/s"
+  },
+  "bodies": {
+    "Earth": {
+      "mu_m3_s2": 398600435507000.0,
+      "radius_m": 6378136.6,
+      "J2": 0.00108262617385222,
+      "zonal_harmonics": {
+        "2": 0.00108262617385222,
+        "3": -2.53241051856772e-06,
+        "4": -1.61989759991697e-06
+      },
+      "spin_axis": [
+        6.123233995736766e-17,
+        0.0,
+        1.0
+      ],
+      "pole_ra_deg_j2000": 0.0,
+      "pole_dec_deg_j2000": 90.0,
+      "rotation_period_s": 86164.10035200001,
+      "rotation_rate_rad_s": 7.292115024135738e-05,
+      "gravity_model": "axisymmetric_zonal",
+      "gravity_model_note": "For high-accuracy Earth orbit work, replace with a selected EGM model and include tesseral terms as needed."
+    }
+  }
+}

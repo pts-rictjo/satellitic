@@ -1,0 +1,38 @@
+{
+  "schema": "satellitic.celestial_constants",
+  "schema_version": 1,
+  "source": "Juno gravity solution, Iess et al. (2018), unnormalised zonals",
+  "G_m3_kg_s2": 6.6743e-11,
+  "units": {
+    "mu": "m^3/s^2",
+    "radius": "m",
+    "rotation_rate": "rad/s"
+  },
+  "bodies": {
+    "Jupiter": {
+      "mu_m3_s2": 1.266865319e+17,
+      "radius_m": 71492000.0,
+      "J2": 0.014696572,
+      "zonal_harmonics": {
+        "2": 0.014696572,
+        "3": -4.2e-08,
+        "4": -0.000586609,
+        "5": -6.9e-08,
+        "6": 3.4198e-05,
+        "7": 1.24e-07,
+        "8": -2.426e-06
+      },
+      "spin_axis": [
+        -0.014602136035502304,
+        -0.43033742027421007,
+        0.9025499888288396
+      ],
+      "pole_ra_deg_j2000": 268.056595,
+      "pole_dec_deg_j2000": 64.495303,
+      "rotation_period_s": 35729.856,
+      "rotation_rate_rad_s": 0.0001758525225284867,
+      "gravity_model": "axisymmetric_zonal",
+      "gravity_model_note": "J2-J8 representative Juno values; zonal-only model."
+    }
+  }
+}

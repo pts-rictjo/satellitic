@@ -1,0 +1,32 @@
+{
+  "schema": "satellitic.celestial_constants",
+  "schema_version": 1,
+  "source": "MESSENGER-era representative value; J2 only",
+  "G_m3_kg_s2": 6.6743e-11,
+  "units": {
+    "mu": "m^3/s^2",
+    "radius": "m",
+    "rotation_rate": "rad/s"
+  },
+  "bodies": {
+    "Mercury": {
+      "mu_m3_s2": 22031868551000.0,
+      "radius_m": 2440530.0,
+      "J2": 5.03e-05,
+      "zonal_harmonics": {
+        "2": 5.03e-05
+      },
+      "spin_axis": [
+        0.09137781820826625,
+        -0.4696473503642596,
+        0.8781124419089661
+      ],
+      "pole_ra_deg_j2000": 281.0103,
+      "pole_dec_deg_j2000": 61.4155,
+      "rotation_period_s": 5067031.68,
+      "rotation_rate_rad_s": 1.240013030109886e-06,
+      "gravity_model": "axisymmetric_zonal",
+      "gravity_model_note": "Higher-degree zonals omitted in this baseline."
+    }
+  }
+}
