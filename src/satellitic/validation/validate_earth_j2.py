@@ -282,7 +282,7 @@ def validate_earth_j2(*, output_dir: str | Path = "earth_j2_validation",
     """Run J2-off/on comparison and write CSV, JSON and plots."""
     constants_path = (
         Path(__file__).resolve().parents[1]
-        / "src" / "satellitic" / "planets" / "earth_constants.json"
+        / "planets" / "earth_constants.json"
     )
     constants_document = json.loads(constants_path.read_text(encoding="utf-8"))
     earth_constants = constants_document["bodies"]["Earth"]
