@@ -188,7 +188,7 @@ else:
     #
     # BUILD THE SATELLITE TOPOLOGY
     #
-    from satellitic_local.main_simulator import main_simulator
+    from satellitic.main_simulator import main_simulator
     selection = ['A', 'B', 'D']
     systems = {
         s_: systems_5Cs142dE[s_]
