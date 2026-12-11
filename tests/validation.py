@@ -19,3 +19,6 @@ report = validate_solar_system(
 
 
 print(report["report_path"])
+
+# python satellitic/src/satellitic/validate_earth_j2.py     --duration-days 100 --dt 10 --output-interval 600     --output-dir earth_j2_validation
+
