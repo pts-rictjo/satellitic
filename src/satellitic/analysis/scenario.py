@@ -56,7 +56,7 @@ class AnalysisScenario:
     pointing_overrides: tuple[dict[str, Any], ...]
 
     @classmethod
-    def from_json(cls, source):
+    def from_json(cls, source, *, planet_definition=None):
         raw, source_path = _read_json(source)
         if raw.get('schema') != 'satellitic.scenario' or raw.get('schema_version') != 1:
             raise ScenarioError("Expected schema='satellitic.scenario', schema_version=1")
@@ -66,15 +66,29 @@ class AnalysisScenario:
         trajectory = (base / sim['trajectory']).resolve()
         metadata = ((base / sim['metadata']).resolve() if sim.get('metadata') else trajectory.with_suffix('.meta.json'))
         ledger = ((base / sim['ledger']).resolve() if sim.get('ledger') else trajectory.with_suffix('.ledger.json'))
-        body = str(env.get('primary_body', '')).strip()
-        if not body: raise ScenarioError('environment.primary_body is required')
-        if env.get('body_shape', 'sphere') != 'sphere':
+        profile_environment = {}
+        if planet_definition is not None:
+            try:
+                profile_environment = planet_definition.analysis_environment()
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ScenarioError(f'Could not derive analysis environment from planet_definition: {exc}') from exc
+        body = str(env.get('primary_body') or profile_environment.get('primary_body', '')).strip()
+        if not body: raise ScenarioError('environment.primary_body is required (or pass planet_definition)')
+        if profile_environment and body != profile_environment.get('primary_body'):
+            raise ScenarioError(
+                f"Scenario primary_body {body!r} does not match supplied planet profile "
+                f"{profile_environment.get('primary_body')!r}"
+            )
+        if env.get('body_shape', profile_environment.get('body_shape', 'sphere')) != 'sphere':
             raise ScenarioError("Bootstrap v2 currently supports body_shape='sphere'")
-        radius = _number(env.get('reference_radius_m'), 'environment.reference_radius_m')
+        radius_value = env.get('reference_radius_m', profile_environment.get('reference_radius_m'))
+        if radius_value is None:
+            raise ScenarioError('environment.reference_radius_m is required (or pass planet_definition)')
+        radius = _number(radius_value, 'environment.reference_radius_m')
         if radius <= 0: raise ScenarioError('reference_radius_m must be > 0')
-        ori = env.get('body_orientation') or {}
+        ori = env.get('body_orientation') or profile_environment.get('body_orientation') or {}
         if ori.get('model') != 'uniform_rotation':
-            raise ScenarioError("environment.body_orientation.model must be 'uniform_rotation'")
+            raise ScenarioError("environment.body_orientation.model is required unless supplied by planet_definition")
         axis = tuple(_number(v, 'body_orientation.spin_axis_inertial') for v in ori.get('spin_axis_inertial', []))
         if len(axis) != 3: raise ScenarioError('spin_axis_inertial must have 3 components')
         norm = math.sqrt(sum(v*v for v in axis))
@@ -82,7 +96,7 @@ class AnalysisScenario:
         axis = tuple(v/norm for v in axis)
         orientation = BodyOrientation(axis,
             _number(ori.get('angular_rate_rad_s'), 'body_orientation.angular_rate_rad_s'),
-            _number(ori.get('prime_meridian_angle_rad'), 'body_orientation.prime_meridian_angle_rad'))
+            _number(ori.get('prime_meridian_angle_rad', 0.0), 'body_orientation.prime_meridian_angle_rad'))
         sat_ids = tuple(str(x) for x in selection.get('satellite_ids', []))
         if len(set(sat_ids)) != len(sat_ids): raise ScenarioError('Duplicate satellite_ids')
         stations = raw.get('stations', {})
@@ -156,7 +170,7 @@ class StudyRecipe:
     pointing_overrides: tuple[dict[str, Any], ...]
 
     @classmethod
-    def from_json(cls, source):
+    def from_json(cls, source, *, planet_definition=None):
         raw, path = _read_json(source)
         if raw.get('schema') != 'satellitic.study' or raw.get('schema_version') != 1:
             raise ScenarioError("Expected schema='satellitic.study', schema_version=1")
