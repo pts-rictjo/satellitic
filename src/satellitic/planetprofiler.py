@@ -1,6 +1,6 @@
 """Load a single planetary-centre profile as a Satellitic SolarSystemDefinition."""
 from pathlib import Path
-from satellitic_local import load_solar_system
+from .ephemeris import load_solar_system
 
 PROFILE_DIR = Path(__file__).resolve().parent / "planets"
 
