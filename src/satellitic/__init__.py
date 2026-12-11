@@ -9,10 +9,12 @@ from .ephemeris import (
     load_solar_system,
 )
 from .planetprofiler import load_planet_profile
+from .validation import validate_solar_system
 
 __all__ = [
     "SolarSystemDefinition",
     "compare_states_to_horizons",
     "load_solar_system",
     "load_planet_profile",
+    "validate_solar_system",
 ]
