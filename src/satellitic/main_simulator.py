@@ -272,7 +272,7 @@ def main_simulator(
     bWriteTrajectory=False,
     trajectory_filename=None,
     ledger_filename=None,
-    bVerbose=True,
+    bVerbose=False,
     bDebug=False,
     return_details=False,
     initial_velocity_mode="legacy",
@@ -527,7 +527,7 @@ def main_simulator(
                 )
                 sim_time += dt * steps_per_frame * batch_count
 
-                if bVerbose:
+                if bVerbose and bDebug:
                     print(
                         f"\\rFrame {batch_start + batch_count}/{nframes} | "
                         f"t={sim_time:.3f} s",
