@@ -131,7 +131,88 @@ jax_chunked_simulator( \
     bVerbose = True )
 ```
 
+# Another current run example
+```
+from satellitic import load_solar_system
+from satellitic.main_simulator import main_simulator
 
+# Samma epok för samtliga kroppar.
+# TDB Julian Date, inte UTC.
+epoch_tdb_jd = 2460000.5
+
+solar = load_solar_system(
+    epoch_tdb_jd=epoch_tdb_jd,
+)
+
+## Spara initialtillstånd och källinformation.
+#solar.write("solar_system_initial_conditions.json")
+
+import numpy as np
+
+states  = solar.initial_conditions
+
+r_sun   = np.asarray(states["Sun"]["position_m"])
+r_earth = np.asarray(states["Earth"]["position_m"])
+r_moon  = np.asarray(states["Moon"]["position_m"])
+
+AU = 149597870700.0
+
+earth_sun_distance = np.linalg.norm(r_earth - r_sun)
+moon_earth_distance = np.linalg.norm(r_moon - r_earth)
+
+print(f"Earth-Sun: {earth_sun_distance / AU:.6f} AU")
+print(f"Moon-Earth: {moon_earth_distance / 1000:.2f} km")
+
+
+# print(solar,type(solar)) #  <class 'satellitic_local.ephemeris.SolarSystemDefinition'>
+
+if True:
+    #
+    # RUN THE SOLARSYSTEM SIMULATION
+    #
+    details = main_simulator(
+        **solar.build_kwargs(),
+        run_parameters={
+            "dt": 150.0,
+            "Nframes": 10000,
+            "steps_per_frame": 1000,
+            "write positions": True,
+            "write velocities": True,
+            },
+            coordinate_frame="ssb_icrf", # Behåll Horizons ursprungliga SSB/ICRF-koordinater.
+            return_details=True,
+            bWriteTrajectory=True,
+            bVerbose=False,
+        )
+else:
+    #
+    # BUILD THE SATELLITE TOPOLOGY
+    #
+    from satellitic_local.main_simulator import main_simulator
+    selection = ['A', 'B', 'D']
+    systems = {
+        s_: systems_5Cs142dE[s_]
+        for s_ in selection
+        }
+    #
+    #
+    # RUN THE SOLARSYSTEM WITH EARTH SATELLITES SIMULATION
+    details = main_simulator(
+        **solar.build_kwargs(),
+        satellite_topology={
+            "Earth": systems,
+            },
+        run_parameters={
+            "dt": 10.0,
+            "Nframes": 100,
+            "steps_per_frame": 100,
+            "write positions": True,
+            "write velocities": True,
+            },
+        coordinate_frame="ssb_icrf",
+        return_details=True,
+        )
+```
 
 # DEVELOPMENT SECTION : RESTRUCTURING OF THE SIMULATOR AND ANALYSIS SOCKETS
 
