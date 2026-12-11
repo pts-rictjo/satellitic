@@ -322,7 +322,9 @@ class Starsystem ( object ) :
                     rs_ = item[1][0]
                 else :
                     rs_ = [item[1][0],0,0]
-                self.r_ = xp.asarray( rs_ )
+                # Keep the phase-space invariant even for a one-body system:
+                # positions are always (N, 3), never a bare (3,) vector.
+                self.r_ = xp.asarray(rs_).reshape(1, 3)
             else :
                 if bChecked :
                     rs_ = item[1][0]
@@ -348,9 +350,10 @@ class Starsystem ( object ) :
 
             if not bInitVelocities :
                 if vs_ is None :
-                    vs_ = xp.asarray( vn_ )
+                    # Match the position array shape for single-body systems.
+                    vs_ = xp.asarray(vn_).reshape(1, 3)
                 else :
-                    vs_ = xp.vstack([ vs_ , vn_ ]) 
+                    vs_ = xp.vstack([ vs_ , vn_ ])
 
             if self.m_ is None :
                 self.m_ = xp.asarray([ item[1][2] ])
