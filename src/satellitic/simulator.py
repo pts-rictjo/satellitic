@@ -394,6 +394,41 @@ def run_chunk(state, dyn, config, steps_per_chunk):
     return state_final, traj
 
 
+@partial(
+    jax.jit,
+    static_argnames=[
+        "config", "steps_per_frame", "frames_per_batch", "include_velocities"
+    ],
+)
+def run_output_batch(
+    state,
+    dyn,
+    config,
+    steps_per_frame,
+    frames_per_batch,
+    include_velocities=True,
+):
+    """Advance several output intervals and return only their boundary states.
+
+    Integration remains in JAX throughout the batch.  The caller can transfer
+    the resulting snapshot arrays to the host once per batch instead of
+    synchronising once for every saved frame.
+    """
+    def output_body(current_state, _):
+        next_state, _ = run_chunk(
+            current_state, dyn, config, steps_per_frame
+        )
+        if include_velocities:
+            snapshot = (next_state.r, next_state.v)
+        else:
+            snapshot = next_state.r
+        return next_state, snapshot
+
+    return jax.lax.scan(
+        output_body, state, None, length=frames_per_batch
+    )
+
+
 @partial(jax.jit, static_argnames=["config", "steps_per_chunk"])
 def run_chunkNN(state, dyn, config, steps_per_chunk):
 
@@ -488,6 +523,9 @@ def jax_chunked_simulator(
     dt = run_parameters.get("dt", 5.0)
     Nframes = run_parameters.get("Nframes", 1 )
     steps_per_frame = run_parameters.get("steps_per_frame", 100)
+    trajectory_batch_frames = int(run_parameters.get("trajectory_batch_frames", 16))
+    if trajectory_batch_frames <= 0:
+        raise ValueError("trajectory_batch_frames must be > 0")
 
     if Nframes is None:
         raise ValueError("JAX simulator requires finite Nsteps")
@@ -631,53 +669,96 @@ def jax_chunked_simulator(
     # Main simulation loop
     # --------------------------------------------------
     n_chunks = Nframes
-    print("Running JAX simulation (chunked)...")
-    total_time = n_chunks*steps_per_frame*dt
-    print("Will simulate :",total_time,"[secs] or",total_time/60./60./24.,"[days] using a timestep of",dt,"[secs]\n\n" )
+    total_time = n_chunks * steps_per_frame * dt
+    if bVerbose:
+        print("Running JAX simulation (chunked)...")
+        print(
+            "Will simulate :", total_time, "[secs] or",
+            total_time / 60.0 / 60.0 / 24.0,
+            "[days] using a timestep of", dt, "[secs]\\n\\n"
+        )
 
-    traj = []
-    for chunk_id in range(n_chunks):
+    # Keep historical per-frame state retention only when the explicit debug
+    # dump needs it. Normal production runs retain just the current state.
+    traj = [] if bDebug else None
+    sim_time = 0.0
+    mass_host = (
+        np.asarray(jax.device_get(dyn.m))
+        if writer is not None and iFlag & TrajectoryManager.FLAG_MASS
+        else None
+    )
 
-        # --- JAX execution (fully compiled) ---
-        state, _ = run_chunk( state, dyn, config, steps_per_frame )
-        traj.append(state)
-        #
-        # --- Update simulation time ---
-        sim_time += dt * steps_per_frame
-        #
+    try:
+        if writer is not None and not bDebug:
+            include_velocities = bool(iFlag & TrajectoryManager.FLAG_VEL)
+            for batch_start in range(0, n_chunks, trajectory_batch_frames):
+                batch_count = min(
+                    trajectory_batch_frames, n_chunks - batch_start
+                )
+                state, snapshots = run_output_batch(
+                    state,
+                    dyn,
+                    config,
+                    steps_per_frame,
+                    batch_count,
+                    include_velocities=include_velocities,
+                )
+                if include_velocities:
+                    r_host, v_host = jax.device_get(snapshots)
+                else:
+                    r_host = jax.device_get(snapshots)
+                    v_host = None
+                writer.write_batch(
+                    r=np.asarray(r_host),
+                    v=None if v_host is None else np.asarray(v_host),
+                    m=mass_host,
+                )
+                sim_time += dt * steps_per_frame * batch_count
+                if bVerbose:
+                    print(
+                        f"\\rSimulation time: {sim_time:12.3f} s | "
+                        f"Frames: {batch_start + batch_count}/{n_chunks}",
+                        end="",
+                        flush=True,
+                    )
+        else:
+            for chunk_id in range(n_chunks):
+                state, _ = run_chunk(state, dyn, config, steps_per_frame)
+                sim_time += dt * steps_per_frame
+                if traj is not None:
+                    traj.append(state)
 
-        # --------------------------------------------------
-        # SINGLE device → host transfer per chunk
-        # --------------------------------------------------
-        r_host = np.asarray(state.r)
-        v_host = np.asarray(state.v)
+                if writer is not None:
+                    r_host = jax.device_get(state.r)
+                    v_host = (
+                        jax.device_get(state.v)
+                        if iFlag & TrajectoryManager.FLAG_VEL else None
+                    )
+                    writer.write_step(
+                        r=np.asarray(r_host),
+                        v=None if v_host is None else np.asarray(v_host),
+                        m=mass_host,
+                    )
 
-        # --------------------------------------------------
-        # Write trajectory (host-side)
-        # --------------------------------------------------
-        if writer is not None :
-            writer.write_step( r = r_host, v = v_host, m = dyn.m )
+                if bVerbose and ((chunk_id % 10 == 0) or n_chunks < 10):
+                    print(
+                        f"\\rSimulation time: {sim_time:12.3f} s or "
+                        f"{sim_time / 60.0 / 60.0 / 24.0:12.3f} days | "
+                        f"Step: {(chunk_id + 1) * steps_per_frame}/{total_steps}",
+                        end="",
+                        flush=True,
+                    )
+    finally:
+        if writer is not None:
+            writer.close()
 
-        # --------------------------------------------------
-        # Optional progress
-        # --------------------------------------------------
-        if (chunk_id % 10 == 0) or n_chunks<10 :
+    if bDebug and traj is not None:
+        print("\\n\\n", flush=False)
+        for snapshot in traj:
             print(
-                f"\rSimulation time: {sim_time:12.3f} s or {sim_time/60./60./24.:12.3f} days | Step: {(chunk_id+1)*steps_per_frame}/{total_steps}",
-              end = "",
-              flush = True
+                np.sqrt(np.sum((snapshot.r - snapshot.r[3]) ** 2, axis=1))
+                / (384399 * 1000)
             )
-
-    # --------------------------------------------------
-    # Cleanup
-    # --------------------------------------------------
-    if writer is not None:
-        writer.close()
-
-    if bDebug :
-        print("\n\n",flush=False)
-        for s in traj:
-            print ( np.sqrt(np.sum((s.r-s.r[3])**2,axis=1) )/ (384399*1000) )
 
     print("\n\nSimulation complete.")
 

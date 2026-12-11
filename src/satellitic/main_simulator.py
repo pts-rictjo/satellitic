@@ -299,12 +299,13 @@ def main_simulator(
     Set return_details=True to return a dictionary containing the state and
     the ledger/frame/build metadata.
     """
+    import jax
     import jax.numpy as jnp
 
     from . import constants as constants_module
     from .constants import build_params, _build_srp_dynamic_parameters, DynamicParams, StaticConfig
     from .builder import build_simulation
-    from .simulator import initialize_state, run_chunk
+    from .simulator import initialize_state, run_chunk, run_output_batch
     from .iotools import TrajectoryManager
 
     rp = dict(run_parameters or {})
@@ -333,6 +334,9 @@ def main_simulator(
     dt = float(rp["dt"])
     nframes = int(rp["Nframes"])
     steps_per_frame = int(rp["steps_per_frame"])
+    trajectory_batch_frames = int(rp.get("trajectory_batch_frames", 16))
+    if trajectory_batch_frames <= 0:
+        raise ValueError("run_parameters['trajectory_batch_frames'] must be > 0")
     if not np.isfinite(dt) or dt <= 0:
         raise ValueError("run_parameters['dt'] must be positive and finite")
     if nframes < 0 or steps_per_frame <= 0:
@@ -460,11 +464,17 @@ def main_simulator(
             },
         )
 
-        # Frame zero is the initial state, before propagation.
+        # Frame zero is the initial state, before propagation.  Masses are
+        # constant in this simulator and are transferred only once.
+        mass_host = (
+            np.asarray(jax.device_get(dyn.m))
+            if flags & TrajectoryManager.FLAG_MASS else None
+        )
         writer.write_step(
-            r=np.asarray(state.r),
-            v=np.asarray(state.v) if flags & TrajectoryManager.FLAG_VEL else None,
-            m=np.asarray(dyn.m) if flags & TrajectoryManager.FLAG_MASS else None,
+            r=np.asarray(jax.device_get(state.r)),
+            v=np.asarray(jax.device_get(state.v))
+            if flags & TrajectoryManager.FLAG_VEL else None,
+            m=mass_host,
         )
 
     if bVerbose:
@@ -488,24 +498,55 @@ def main_simulator(
 
     sim_time = 0.0
     try:
-        for frame_index in range(nframes):
-            state, _ = run_chunk(state, dyn, config, steps_per_frame)
-            sim_time += dt * steps_per_frame
-
-            if writer is not None:
-                writer.write_step(
-                    r=np.asarray(state.r),
-                    v=np.asarray(state.v) if flags & TrajectoryManager.FLAG_VEL else None,
-                    m=np.asarray(dyn.m) if flags & TrajectoryManager.FLAG_MASS else None,
+        if writer is not None:
+            include_velocities = bool(flags & TrajectoryManager.FLAG_VEL)
+            # Integrate several output intervals inside one JAX scan.  Only
+            # the selected boundary states are returned to the host.
+            for batch_start in range(0, nframes, trajectory_batch_frames):
+                batch_count = min(
+                    trajectory_batch_frames, nframes - batch_start
                 )
-
-            if bVerbose and (frame_index % 10 == 0 or nframes < 10):
-                print(
-                    f"\rFrame {frame_index + 1}/{nframes} | "
-                    f"t={sim_time:.3f} s",
-                    end="",
-                    flush=True,
+                state, snapshots = run_output_batch(
+                    state,
+                    dyn,
+                    config,
+                    steps_per_frame,
+                    batch_count,
+                    include_velocities=include_velocities,
                 )
+                if include_velocities:
+                    r_host, v_host = jax.device_get(snapshots)
+                else:
+                    r_host = jax.device_get(snapshots)
+                    v_host = None
+
+                writer.write_batch(
+                    r=np.asarray(r_host),
+                    v=None if v_host is None else np.asarray(v_host),
+                    m=mass_host,
+                )
+                sim_time += dt * steps_per_frame * batch_count
+
+                if bVerbose:
+                    print(
+                        f"\\rFrame {batch_start + batch_count}/{nframes} | "
+                        f"t={sim_time:.3f} s",
+                        end="",
+                        flush=True,
+                    )
+        else:
+            # No output requested: avoid host transfers and retain only the
+            # current state.  The integration kernel remains unchanged.
+            for frame_index in range(nframes):
+                state, _ = run_chunk(state, dyn, config, steps_per_frame)
+                sim_time += dt * steps_per_frame
+                if bVerbose and (frame_index % 10 == 0 or nframes < 10):
+                    print(
+                        f"\\rFrame {frame_index + 1}/{nframes} | "
+                        f"t={sim_time:.3f} s",
+                        end="",
+                        flush=True,
+                    )
     finally:
         if writer is not None:
             writer.close()

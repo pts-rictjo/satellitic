@@ -453,6 +453,133 @@ for i in range(Nmc):
 
         self.N_steps_written += 1
 
+    def write_batch(self, r, v=None, m=None, types=None):
+        """Write several static-particle frames with one buffered file write.
+
+        The batch layout is byte-for-byte identical to repeated ``write_step``
+        calls.  Inputs are host arrays; device-to-host transfer should be
+        performed once by the simulator before calling this method.
+        """
+        dtype = self.float_dtype
+        positions = np.asarray(r, dtype=dtype, order="C")
+        if positions.ndim != 3 or positions.shape[2] != 3:
+            raise ValueError("batched positions must have shape (frames, N, 3)")
+        n_frames, n_particles, _ = positions.shape
+        if n_frames == 0:
+            return
+
+        # Dynamic TRJX stores a particle count before every frame.  Retain the
+        # established per-frame writer for this less common format.
+        if self.flags & self.FLAG_DYN:
+            if self.version == 1:
+                raise ValueError("TRJ1 does not support dynamic particle counts")
+            velocities = None if v is None else np.asarray(v)
+            masses = None if m is None else np.asarray(m)
+            frame_types = None if types is None else np.asarray(types)
+            for i in range(n_frames):
+                mi = masses if masses is None or masses.ndim == 1 else masses[i]
+                ti = frame_types if frame_types is None or frame_types.ndim == 1 else frame_types[i]
+                self.write_step(
+                    positions[i],
+                    None if velocities is None else velocities[i],
+                    mi,
+                    ti,
+                )
+            return
+
+        if n_particles != self.N:
+            raise ValueError(
+                f"Expected {self.N} particle positions per frame, received {n_particles}"
+            )
+
+        if self.version == 1:
+            self.f.write(np.asarray(positions, dtype=np.float32, order="C").tobytes())
+            self.N_steps_written += n_frames
+            return
+
+        velocities = None
+        if self.flags & self.FLAG_VEL:
+            if v is None:
+                raise ValueError("Velocity output is enabled but no velocities were supplied")
+            velocities = np.asarray(v, dtype=dtype, order="C")
+            if velocities.shape != (n_frames, n_particles, 3):
+                raise ValueError(
+                    f"batched velocities must have shape ({n_frames}, {n_particles}, 3)"
+                )
+
+        masses = None
+        if self.flags & self.FLAG_MASS:
+            if m is None:
+                raise ValueError("Mass output is enabled but no masses were supplied")
+            masses = np.asarray(m, dtype=dtype, order="C")
+            if masses.shape == (n_particles,):
+                pass
+            elif masses.shape != (n_frames, n_particles):
+                raise ValueError(
+                    f"masses must have shape ({n_particles},) or "
+                    f"({n_frames}, {n_particles})"
+                )
+
+        frame_types = None
+        if self.flags & self.FLAG_TYPE:
+            if types is None:
+                raise ValueError("Per-frame type output is enabled but no types were supplied")
+            frame_types = np.asarray(types, dtype=np.uint8, order="C")
+            if frame_types.shape != (n_frames, n_particles):
+                raise ValueError(
+                    f"batched types must have shape ({n_frames}, {n_particles})"
+                )
+
+        itemsize = dtype.itemsize
+        position_bytes = n_particles * 3 * itemsize
+        velocity_bytes = position_bytes if velocities is not None else 0
+        mass_bytes = n_particles * itemsize if masses is not None else 0
+        type_bytes = n_particles if frame_types is not None else 0
+        frame_stride = position_bytes + velocity_bytes + mass_bytes + type_bytes
+
+        # Build the existing frame-interleaved TRJX layout in one contiguous
+        # buffer: positions, optional velocities, masses and types per frame.
+        payload = bytearray(n_frames * frame_stride)
+        position_view = np.ndarray(
+            (n_frames, n_particles, 3), dtype=dtype, buffer=payload,
+            offset=0,
+            strides=(frame_stride, 3 * itemsize, itemsize),
+        )
+        position_view[...] = positions
+        offset = position_bytes
+
+        if velocities is not None:
+            velocity_view = np.ndarray(
+                (n_frames, n_particles, 3), dtype=dtype, buffer=payload,
+                offset=offset,
+                strides=(frame_stride, 3 * itemsize, itemsize),
+            )
+            velocity_view[...] = velocities
+            offset += velocity_bytes
+
+        if masses is not None:
+            mass_view = np.ndarray(
+                (n_frames, n_particles), dtype=dtype, buffer=payload,
+                offset=offset,
+                strides=(frame_stride, itemsize),
+            )
+            if masses.ndim == 1:
+                mass_view[...] = masses[None, :]
+            else:
+                mass_view[...] = masses
+            offset += mass_bytes
+
+        if frame_types is not None:
+            type_view = np.ndarray(
+                (n_frames, n_particles), dtype=np.uint8, buffer=payload,
+                offset=offset,
+                strides=(frame_stride, 1),
+            )
+            type_view[...] = frame_types
+
+        self.f.write(payload)
+        self.N_steps_written += n_frames
+
     def _metadata_filename(self):
         """Return the JSON sidecar path corresponding to this trajectory."""
         root, _ = os.path.splitext(self.filename_)
