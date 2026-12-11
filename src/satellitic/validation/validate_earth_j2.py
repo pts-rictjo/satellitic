@@ -105,7 +105,7 @@ def _read_trjx(path: Path, ledger_path: Path):
     ``TypeError: object of type 'NoneType' has no len()`` if the file is
     missing, empty, or truncated.
     """
-    from satellitic_local.iotools import TrajectoryManager
+    from satellitic.iotools import TrajectoryManager
 
     path = Path(path)
     ledger_path = Path(ledger_path)
@@ -164,8 +164,8 @@ def _run_case(*, output_dir: Path, j2_enabled: bool, duration_days: float,
               dt_s: float, output_interval_s: float, altitude_km: float,
               mu: float, radius: float, mass: float, j2: float, spin_axis: np.ndarray,
               inclinations_deg: tuple[float, ...], b_verbose: bool):
-    from satellitic_local.constants import celestial_types
-    from satellitic_local.main_simulator import main_simulator
+    from satellitic.constants import celestial_types
+    from satellitic.main_simulator import main_simulator
 
     case_name = "j2_on" if j2_enabled else "j2_off"
     case_dir = output_dir / case_name
