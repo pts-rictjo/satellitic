@@ -4,6 +4,9 @@ from .ephemeris import load_solar_system
 
 PROFILE_DIR = Path(__file__).resolve().parent / "planets"
 
+def set_profile_dir(directory: str):
+    PROFILE_DIR = directory
+
 def load_planet_profile(name: str, epoch_tdb_jd: float = 2451545.0):
     slug = name.strip().lower()
     topology = PROFILE_DIR / f"{slug}_topology.json"
