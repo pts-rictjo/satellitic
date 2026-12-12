@@ -13,7 +13,8 @@ lic_ = """
    See the License for the specific language governing permissions and
    limitations under the License.
 """
-from .init import *
+from ..init import *
+import matplotlib.pyplot as plt
 # -----------------------
 # backend & animation helpers
 # -----------------------

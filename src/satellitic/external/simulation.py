@@ -13,13 +13,13 @@ lic_ = """
    See the License for the specific language governing permissions and
    limitations under the License.
 """
-from .init import *
+from ..init import *
 # -----------------------
 # Top-level Newtonian dynamics
 # -----------------------
 import numpy as np
-from .constants import constants_solar_system, solarsystem
-from .constants import celestial_types, build_run_system
+from ..constants import constants_solar_system, solarsystem
+from ..constants import celestial_types, build_run_system
 
 TYPE_PLANET     = celestial_types['Planet']
 TYPE_STAR       = celestial_types['Star']
@@ -27,22 +27,15 @@ TYPE_MOON       = celestial_types['Moon']
 TYPE_SATELLITE  = celestial_types['Satellit']
 TYPE_OTHER      = celestial_types['Other']
 
-import sys
-def excepthook(type, value, tb):
-    import traceback
-    traceback.print_exception(type, value, tb)
-sys.excepthook = excepthook
-
 bUseJax = False
 try :
         import jax
         jax.config.update("jax_enable_x64", True)
         bUseJax = True
-        print("ImportSuccess:", "HAS JAX IN ENVIRONMENT")
-except ImportError :
-        print ( "ImportError:","JAX: WILL NOT USE IT")
+except ImportError:
+        bUseJax = False
 except OSError:
-        print ( "OSError:","JAX: WILL NOT USE IT")
+        bUseJax = False
 
 if bUseJax:
     import jax.numpy as xp
@@ -176,7 +169,7 @@ def forceElasticCollision ( separation , Rdim , a=1 , p=6, eps=0.01 ) :
 
 if bUseJax :
 
-    from .gravity import accel_zonal_harmonics
+    from ..gravity import accel_zonal_harmonics
 
     @jax.jit
     def accel(r, m, params):
@@ -539,7 +532,7 @@ def newtonian_simulator( \
         print( r , '\n' , v , '\n' , m )
     #
     # CREATION AND SETUP OF A LEDGER
-    from .constants import InteractionLedger
+    from ..constants import InteractionLedger
     if not ( run_parameters['mass_epsilon'] is None and run_parameters['mass_rule'] is None ) :
         run_system.ledger = InteractionLedger( mass_rule = run_parameters['mass_rule'] ,
                     mass_epsilon = run_parameters['mass_epsilon'] )
@@ -567,7 +560,7 @@ def newtonian_simulator( \
     if Nsat > 0 :
         print(f'Applied J2 corrections to {Nsat} LEO satellites')
 
-    from .constants import build_params
+    from ..constants import build_params
     params = build_params(run_system)
     if bVerbose:
         print ( 'Jax structs initialized')
@@ -579,7 +572,7 @@ def newtonian_simulator( \
 
     writer = None
     if bWriteTrajectory :
-        from .iotools import TrajectoryManager
+        from ..iotools import TrajectoryManager
         writer = TrajectoryManager(
             trajectory_filename,
             particle_types=run_system.get_particle_types(),
@@ -850,7 +843,7 @@ def jax_simulator( \
         print( r , '\n' , v , '\n' , m )
     #
     # CREATION AND SETUP OF A LEDGER
-    from .constants import InteractionLedger
+    from ..constants import InteractionLedger
     print ( run_parameters )
     if not ( run_parameters.get('mass_epsilon',None) is None and run_parameters.get('mass_rule',None) is None ) :
         run_system.ledger = InteractionLedger( mass_rule = run_parameters.get('mass_rule',None) ,
@@ -874,7 +867,7 @@ def jax_simulator( \
     if Nsat > 0 :
         print(f'Applied J2 corrections to {Nsat} LEO satellites')
 
-    from .constants import build_params
+    from ..constants import build_params
     params = build_params(run_system)
     params = {**run_parameters,**params}
     if bVerbose:
@@ -885,15 +878,15 @@ def jax_simulator( \
     #
     print ( 'Simulating celestial dynamics')
     print ( Ncurrent , 'body problem ... ' )
-    from .simulator import simulate
-    #from .simulator import simulate_jax_stream as simulate
+    from ..simulator import simulate
+    #from ..simulator import simulate_jax_stream as simulate
     sim = simulate( r, v, m, dt = dt,
                    Nsteps = Nsteps, steps_per_frame = steps_per_frame,
                    params = params )
 
     writer = None
     if bWriteTrajectory :
-        from .iotools import TrajectoryManager
+        from ..iotools import TrajectoryManager
         from functools import reduce
 
         iFlag = 0
@@ -1153,7 +1146,7 @@ def run_snapshot_simulation(
     # 1) gather TLEs (CelesTrak primary, local fallback)
     tles = []
     if local_tle_file is None :
-        from .iotools import fetch_tle_group_celestrak, parse_tle_text
+        from ..iotools import fetch_tle_group_celestrak, parse_tle_text
         for g in groups:
             try:
                 print(f"Fetching TLEs for group '{g}' from CelesTrak...")
@@ -1169,7 +1162,7 @@ def run_snapshot_simulation(
                 print(f"  failed to fetch {g} from CelesTrak: {e}; continuing")
 
     if len(tles) == 0 :
-        from .iotools import load_local_tles
+        from ..iotools import load_local_tles
         # local file
         print("No TLEs downloaded from CelesTrak; attempting to load local TLE file:", local_tle_file)
         try:
@@ -1196,7 +1189,7 @@ def run_snapshot_simulation(
     print("  propagated:", pos_teme_km.shape[0], "satellites")
 
     # 3) TEME -> ECEF (km)
-    from .convert import teme_to_ecef_km, ecef_to_geodetic_wgs84_km
+    from ..convert import teme_to_ecef_km, ecef_to_geodetic_wgs84_km
     print("Converting TEME -> ECEF (km) (astropy fallback if available)")
     pos_ecef_km = teme_to_ecef_km(pos_teme_km, epoch)
 
@@ -1221,7 +1214,7 @@ def run_snapshot_simulation(
         print("CuPy detected and will be used for parts of computation (GPU).")
 
     # 7) aggregate beams to ground
-    from .beam import aggregate_beams_to_ground
+    from ..beam import aggregate_beams_to_ground
     print("Aggregating beams to ground (this can be slow for large N; tune chunks)...")
     t0 = time.time()
     total_counts, pref_counts, cofreq_map, power_dbw, Nvis = aggregate_beams_to_ground(
@@ -1267,7 +1260,7 @@ def run_snapshot_simulation(
     plot_heatmap(combined_cofreq_grid, lat_vals, lon_vals, out_cofreq_png, title="Co-frequency beams")
 
     # Save CSVs and grids
-    from .convert import save_flat_csv
+    from ..convert import save_flat_csv
     out_nvis_csv = os.path.join(out_dir, "nvis_beams.csv")
     out_total_csv = os.path.join(out_dir, "total_beams.csv")
     out_pref_csv = os.path.join(out_dir, "preferred_beams.csv")

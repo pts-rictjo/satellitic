@@ -17,7 +17,7 @@ lic_ = """
 Generate scalable Walker-style satellite constellations and export TLEs
 from pandas DataFrame definitions.
 """
-from .init import *
+from ..init import *
 
 import numpy as np
 import pandas as pd
@@ -26,18 +26,17 @@ bUseSRS = False
 try :
         import pyodbc
         bUseSRS = True
-        print("ImportSuccess:", "HAS pyodbc IN ENVIRONMENT")
-except ImportError :
-        print ( "ImportError:","pyodbc: WILL NOT USE IT")
+except ImportError:
+        bUseSRS = False
 except OSError:
-        print ( "OSError:","pyodbc: WILL NOT USE IT")
+        bUseSRS = False
 
 from datetime import datetime
 
 MU = MU_EARTH_GRAV
 R_EARTH = R_EARTH_KM
 
-from .constants import cept_systems, systems_5Cs142dE_20241108, systems_5Cs142dE, recommended_system_names
+from ..constants import cept_systems, systems_5Cs142dE_20241108, systems_5Cs142dE, recommended_system_names
 # ---------------------------------------------------------------------
 # Orbital utilities
 # ---------------------------------------------------------------------
