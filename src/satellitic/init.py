@@ -16,9 +16,7 @@ lic_ = """
 import math, time, os, sys, traceback
 from typing import List, Tuple, Dict, Optional, Any
 import numpy as np
-import requests
 import datetime
-import matplotlib.pyplot as plt
 
 
 # Optional dependencies: astropy (for precise TEME->ECEF), cupy (GPU)

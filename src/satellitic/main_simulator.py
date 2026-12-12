@@ -578,3 +578,33 @@ def main_simulator(
 
 # A descriptive alias for scripts that prefer the longer name.
 simulate_system = main_simulator
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the simulator from a JSON file containing ``main_simulator`` kwargs.
+
+    Example: ``python -m satellitic.main_simulator run.json``.
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Run a Satellitic simulation from JSON configuration.")
+    parser.add_argument("config", type=Path, help="JSON file with main_simulator keyword arguments")
+    args = parser.parse_args(argv)
+    with args.config.open("r", encoding="utf-8") as stream:
+        config = json.load(stream)
+    if not isinstance(config, dict):
+        parser.error("configuration root must be a JSON object")
+    result = main_simulator(**config)
+    if isinstance(result, dict):
+        print("Simulation completed.")
+        if "simulated_time_s" in result:
+            print(f"Simulated time: {result['simulated_time_s']:g} s")
+        if "trajectory_filename" in result:
+            print(f"Trajectory: {result['trajectory_filename']}")
+    else:
+        print("Simulation completed.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

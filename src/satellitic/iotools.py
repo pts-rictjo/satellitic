@@ -947,6 +947,8 @@ def tles_to_states(sats, epoch):
 
 
 def fetch_tle_group_celestrak(group: str, timeout: int = 30) -> str:
+    import requests
+
     url = f"https://celestrak.com/NORAD/elements/gp.php?GROUP={group}&FORMAT=tle"
     r = requests.get(url, timeout=timeout)
     r.raise_for_status()
@@ -1063,8 +1065,45 @@ def collate_tle_data(
                 continue
     fo.close()
 
+def main(argv=None):
+    """Small command-line interface for trajectory inspection and TLE updates."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Satellitic trajectory and TLE utilities")
+    sub = parser.add_subparsers(dest="command")
+    inspect = sub.add_parser("inspect", help="print TRJ1/TRJX trajectory header information")
+    inspect.add_argument("trajectory")
+    download = sub.add_parser("download-tles", help="download and collate configured CelesTrak TLE groups")
+    download.add_argument("--out-dir", default="tle_downloads")
+    download.add_argument("--local-file", default=LOCAL_TLE_FALLBACK)
+    download.add_argument("--groups", nargs="+", default=CELESTRAK_GROUPS)
+    args = parser.parse_args(argv)
+
+    if args.command == "inspect":
+        reader = TrajectoryManager(args.trajectory).open_for_read()
+        try:
+            print(f"File: {args.trajectory}")
+            print(f"Format: {'TRJ1' if reader.version == 1 else f'TRJX v{reader.version}'}")
+            print(f"Particles: {reader.N}")
+            print(f"Frames: {reader.Nt}")
+            print(f"Frame interval: {reader.dt_frame:g} s")
+            print(f"Flags: {reader.flags}")
+        finally:
+            if reader.f is not None:
+                reader.f.close()
+        return 0
+
+    if args.command == "download-tles":
+        download_tle_data(out_dir=args.out_dir, groups=args.groups)
+        collate_tle_data(out_dir=args.out_dir, groups=args.groups, local_tle_file=args.local_file)
+        return 0
+
+    # Retain the historical no-argument module execution behaviour.
+    download_tle_data()
+    collate_tle_data()
+    return 0
+
+
 if __name__ == "__main__":
-    if True :
-        download_tle_data()
-        collate_tle_data()
+    raise SystemExit(main())
 

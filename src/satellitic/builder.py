@@ -281,12 +281,17 @@ def _resolve_initial_conditions(
             "initial_velocity_mode must be 'legacy' or 'parent_tangent'"
         )
 
-    # The original Starsystem behaviour was all-or-nothing: if even one body
-    # lacked a velocity, guess_initial_velocities() replaced the velocities of
-    # every celestial body. Preserve that detail in legacy mode because mixed
-    # supplied/guessed velocities do not reproduce the historical initial state.
+    # Preserve the historical all-or-nothing fallback for untouched legacy
+    # presets. Explicit user velocity overrides are authoritative: do not
+    # silently replace them merely because another body's velocity is absent.
+    explicit_velocity_override = any(
+        isinstance(overrides.get(name), Mapping)
+        and overrides[name].get("velocity_m_s") is not None
+        for name in descriptors
+    )
     regenerate_all = (
         initial_velocity_mode == "legacy"
+        and not explicit_velocity_override
         and any(item.get("velocity_m_s") is None for item in state.values())
     )
     visiting: set[str] = set()
@@ -351,9 +356,8 @@ def _resolve_initial_conditions(
     # performed a second barycentric correction after adding all satellites.
     # These two stages are NOT generally equivalent to one correction on the
     # raw celestial + satellite velocities, because the satellites inherit the
-    # first correction. Preserve the sequence only for the legacy all-or-nothing
-    # missing-velocity path; fully supplied velocities were not pre-corrected
-    # by Starsystem.assign_from_dict().
+    # first correction. Preserve this sequence only for the legacy all-or-nothing
+    # fallback; explicit velocity overrides are left untouched here.
     if regenerate_all:
         masses = np.asarray(
             [constants[name]["mass_kg"] for name in descriptors],
