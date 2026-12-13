@@ -21,6 +21,16 @@ import json
 import os
 from .constants import celestial_types, bUseJax
 
+try:
+    import jax
+    import jax.numpy as jnp
+except (ImportError, OSError):
+    jax = None
+    jnp = np
+
+# Historical callers use both names in the Monte-Carlo reader helpers.
+numpy = np
+
 TYPE_PLANET     = celestial_types['Planet']
 TYPE_STAR       = celestial_types['Star']
 TYPE_MOON       = celestial_types['Moon']

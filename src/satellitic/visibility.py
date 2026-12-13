@@ -409,7 +409,8 @@ def visibility_percentiles(
     percentiles=(1, 5, 50, 95, 99),
     seed=42,
     chunk_size=128,
-    satellite_indices=None
+    satellite_indices=None,
+    precision="auto",
 ):
     """
     Calculate visibility and communication statistics.
@@ -462,10 +463,24 @@ def visibility_percentiles(
     co-frequency statistics.
     """
 
-    ground_points = jnp.asarray(
-        ground_points,
-        dtype=jnp.float32
-    )
+    if precision not in ("auto", "float32", "float64"):
+        raise ValueError("precision must be 'auto', 'float32' or 'float64'")
+    if precision == "auto":
+        if hasattr(trajectory, "float_dtype"):
+            compute_dtype = trajectory.float_dtype
+        elif trajectory is not None and hasattr(trajectory, "dtype"):
+            compute_dtype = np.dtype(trajectory.dtype)
+        elif satellite_points is not None and hasattr(satellite_points, "dtype"):
+            compute_dtype = np.dtype(satellite_points.dtype)
+        else:
+            compute_dtype = np.dtype(np.float64)
+        if compute_dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+            compute_dtype = np.dtype(np.float64)
+    else:
+        compute_dtype = np.dtype(precision)
+    jax_dtype = jnp.float64 if compute_dtype == np.dtype(np.float64) else jnp.float32
+
+    ground_points = jnp.asarray(ground_points, dtype=jax_dtype)
 
     if ground_points.ndim != 2 or ground_points.shape[1] != 2:
         raise ValueError("ground_points must have shape (Ng, 2)")
@@ -488,7 +503,7 @@ def visibility_percentiles(
 
         satellite_points = jnp.asarray(
             satellite_points,
-            dtype=jnp.float32
+            dtype=jax_dtype
         )
 
         if satellite_points.ndim != 2 or satellite_points.shape[1] != 3:
@@ -570,7 +585,7 @@ def visibility_percentiles(
 
         trajectory = jnp.asarray(
             trajectory,
-            dtype=jnp.float32
+            dtype=jax_dtype
         )
 
         if trajectory.ndim != 3 or trajectory.shape[-1] != 3:
@@ -626,7 +641,7 @@ def visibility_percentiles(
 
             frames = jnp.asarray(
                 frames,
-                dtype=jnp.float32
+                dtype=jax_dtype
             )
 
         else:
@@ -641,8 +656,8 @@ def visibility_percentiles(
             ground_xyz,
             normals,
             frequency_ids,
-            jnp.asarray(elevation_min, dtype=jnp.float32),
-            jnp.asarray(gaussian_sigma, dtype=jnp.float32),
+            jnp.asarray(elevation_min, dtype=jax_dtype),
+            jnp.asarray(gaussian_sigma, dtype=jax_dtype),
             mode
         )
 

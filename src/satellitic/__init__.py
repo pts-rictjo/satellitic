@@ -1,7 +1,17 @@
 """Public package interface for Satellitic."""
 
+# The simulation and analysis geometry use SI coordinates at planetary and
+# astronomical scales.  Enable JAX float64 once, before importing modules that
+# create JAX arrays or compile kernels.  Individual workflows still select
+# float32/float64 explicitly through array dtypes.
+try:
+    import jax as _jax
+    _jax.config.update("jax_enable_x64", True)
+except (ImportError, OSError):
+    _jax = None
+
 name = "satellitic"
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 from .ephemeris import (
     SolarSystemDefinition,

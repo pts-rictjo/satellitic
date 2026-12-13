@@ -19,8 +19,6 @@ import jax.numpy as jnp
 from jax import lax
 from functools import partial
 
-import os
-os.environ["JAX_ENABLE_X64"] = "True"
 
 
 # ============================================================
@@ -213,7 +211,7 @@ def hilbert_2d_map(X_low, bits=8, window=32, ensemble_size=4, key=jax.random.PRN
 
         # Smooth positions along Hilbert curve
         pad = window // 2
-        padded = jnp.pad(grid_sorted.astype(jnp.float32), ((pad,pad),(0,0)), mode='edge')
+        padded = jnp.pad(grid_sorted, ((pad,pad),(0,0)), mode='edge')
 
         smoothed = []
         for i in range(N):

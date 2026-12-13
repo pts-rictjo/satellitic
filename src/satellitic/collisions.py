@@ -1,6 +1,5 @@
 import jax
 import jax.numpy as jnp
-jax.config.update("jax_enable_x64", True)
 from functools import partial
 xp=jnp
 bUseJax = True
@@ -215,7 +214,7 @@ def detect_collisions(r, v, radii, mass, order, neighbor_window=64):
     
     # Initialize collision array: [count, (i, j, overlap, dist), ...]
     max_collisions = N * neighbor_window // 2  # Upper bound
-    collisions = jnp.zeros((max_collisions + 1, 4), dtype=jnp.float32)
+    collisions = jnp.zeros((max_collisions + 1, 4), dtype=r.dtype)
     collisions = collisions.at[0, 0].set(1)  # Store count at index 0
     
     # Scan all particles
