@@ -16,6 +16,8 @@ A visualisation tool for these trajectories can be found here [satviz](https://g
 Install the package using :
 ```
 pip install satellitic
+# Install the legacy TLE/visualisation workflows as well:
+pip install "satellitic[external]"
 ```
 
 ## Example
@@ -25,7 +27,7 @@ In order to create a similar image as this:
 place the content of this projects data folder in you run root and execute the below code
 ```
 from satellitic.init import ALL_CELESTRAK_GROUPS,PREFERRED_BANDS
-import satellitic.simulation as satsim
+from satellitic.external import simulation as satsim
 
 out = satsim.run_snapshot_simulation(
             out_dir="sim_20251212_dev",
@@ -64,7 +66,7 @@ print ( tdf .describe() )
 # To view an orbital simulation
 Note that the streaming 3D vispy visualisation cannot handle huge amounts of satellites. Test with a small tle file and then offload to the trajectory file
 ```
->>> from satellitic.simulation import newtonian_simulator
+>>> from satellitic.external.simulation import newtonian_simulator
 ImportSuccess: HAS JAX IN ENVIRONMENT
 >>> newtonian_simulator( run_parameters  = { 'dt':5e1,
             'Nsteps':None ,
@@ -88,14 +90,14 @@ To write a trajectory file you can specify
 # Creating a TLE file from default system definitions
 In order to create TLE definitions for systems, any viable dictionary can be supplied to the below defined function. The dictionaries of the systems as defined in the [ITU defintions](https://www.itu.int/md/R23-WP5C-C-0142/en) are already included as defaults:
 ```
-from satellitic.constellation import create_tle_from_system_selection
+from satellitic.external.constellation import create_tle_from_system_selection
 if __name__=='__main__':
     selection		= ['A','B','D']
     tle_df = create_tle_from_system_selection( selection , output_file = "constellation_systems-" + '-'.join(selection) + ".tle" )
 ```
 ## creating TLE:s from a SRS database
 ```
-    from satellitic.constellation import SRSDatabase, get_active_constellations, build_unique_satellite_rows, generate_tle_file_from_srs_df
+    from satellitic.external.constellation import SRSDatabase, get_active_constellations, build_unique_satellite_rows, generate_tle_file_from_srs_df
 
     path_ = "Data/Satellit/SRS/srs3048/"
 
