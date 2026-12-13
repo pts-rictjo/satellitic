@@ -26,9 +26,6 @@ Improvements:
 - better JAX fusion
 """
 
-import os
-os.environ["JAX_ENABLE_X64"] = "False"
-
 import jax
 import jax.numpy as jnp
 import jax.scipy as jsp

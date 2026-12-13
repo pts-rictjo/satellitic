@@ -19,9 +19,6 @@ Ultra-High Dim Hilbert Ensemble Map (1M+ points, 10k+ dims)
 Deterministic, GPU/TPU-compatible, cluster-preserving
 """
 
-import os
-os.environ["JAX_ENABLE_X64"] = "True"
-
 import jax
 import jax.numpy as jnp
 from functools import partial
