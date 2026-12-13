@@ -189,3 +189,104 @@ def test_trjx_batched_writer_supports_positions_only_float32(tmp_path):
     batched.write_batch(positions)
     batched.close()
     assert repeated_path.read_bytes() == batch_path.read_bytes()
+
+
+def test_trjx_v3_float32_roundtrip_all_reader_paths(tmp_path):
+    path = tmp_path / "precision32_all_fields.trj"
+    flags = (TrajectoryManager.FLAG_POS | TrajectoryManager.FLAG_VEL |
+             TrajectoryManager.FLAG_MASS | TrajectoryManager.FLAG_TYPE)
+    positions = np.array([[1.25e6, -2.5e6, 3.75e6], [7.0e6, 8.0e6, 9.0e6]], dtype=np.float64)
+    velocities = positions / 1000.0
+    masses = np.array([5.0e24, 1250.5], dtype=np.float64)
+    types = np.array([1, 3], dtype=np.uint8)
+    writer = TrajectoryManager(
+        str(path), particle_types=np.array([1, 3], dtype=np.uint8),
+        dt_frame=5.0, version=3, precision="float32", flags=flags,
+    )
+    writer.write_step(positions, velocities, masses, types)
+    writer.close()
+
+    source = TrajectorySource(path)
+    assert source.position_dtype == np.dtype("<f4")
+    assert source.execution_dtype == np.dtype("<f4")
+    batch = next(source.iter_batches(1))
+    assert batch.positions_m.dtype == np.dtype("<f4")
+    assert batch.velocities_m_s.dtype == np.dtype("<f4")
+    assert batch.masses_kg.dtype == np.dtype("<f4")
+    np.testing.assert_array_equal(batch.positions_m[0], positions.astype(np.float32))
+    np.testing.assert_array_equal(batch.velocities_m_s[0], velocities.astype(np.float32))
+    np.testing.assert_array_equal(batch.masses_kg[0], masses.astype(np.float32))
+    np.testing.assert_array_equal(batch.frame_types[0], types)
+
+    reader = TrajectoryManager(str(path))
+    reader.open_for_read()
+    assert reader.get_frame(0).dtype == np.dtype("<f4")
+    assert np.dtype(reader.get_frame_jax(0).dtype) == np.dtype("float32")
+    np.testing.assert_array_equal(reader.get_frame(0), positions.astype(np.float32))
+    np.testing.assert_array_equal(reader.get_frame(0, "vel"), velocities.astype(np.float32))
+    np.testing.assert_array_equal(reader.get_frame(0, "mass"), masses.astype(np.float32))
+    np.testing.assert_array_equal(reader.get_frame(0, "type"), types)
+    steps, _, _, _, _ = reader.read_trj(str(path))
+    np.testing.assert_array_equal(steps[0]["r"], positions.astype(np.float32))
+    memmap_fields, _, _, _, _ = reader.read_trj_memmap_v2(str(path))
+    assert memmap_fields["r"].dtype == np.dtype("<f4")
+    np.testing.assert_array_equal(memmap_fields["r"][0], positions.astype(np.float32))
+
+
+def test_trajectory_execution_precision_is_resolved_once_and_can_be_overridden(tmp_path):
+    path = tmp_path / "precision_policy.trj"
+    _write(TrajectoryManager, path, precision="float32")
+
+    automatic = TrajectorySource(path)
+    assert automatic.requested_precision == "auto"
+    assert automatic.position_dtype == np.dtype("<f4")
+    assert automatic.execution_precision == "float32"
+    assert automatic.effective_precision_dtype == np.dtype("<f4")
+
+    promoted = TrajectorySource(path, precision="float64")
+    assert promoted.position_dtype == np.dtype("<f4")
+    assert promoted.execution_dtype == np.dtype("<f8")
+    assert promoted.effective_precision_dtype == np.dtype("<f4")
+    promoted_batch = next(promoted.iter_batches(1))
+    assert promoted_batch.positions_m.dtype == np.dtype("<f8")
+
+    downcast = TrajectorySource(path, precision="float32")
+    assert downcast.execution_dtype == np.dtype("<f4")
+
+
+def test_invalid_trajectory_execution_precision_is_rejected(tmp_path):
+    path = tmp_path / "invalid_precision.trj"
+    _write(TrajectoryManager, path, precision="float32")
+    import pytest
+    with pytest.raises(ValueError, match="precision must be"):
+        TrajectorySource(path, precision="float16")
+
+
+def test_legacy_visibility_kernel_preserves_float32_and_float64_inputs():
+    from satellitic.visibility import visibility_percentiles
+
+    for dtype in (np.float32, np.float64):
+        result = visibility_percentiles(
+            ground_points=np.asarray([[0.0, 0.0]], dtype=dtype),
+            satellite_points=np.asarray([[0.0, 0.0, 500_000.0]], dtype=dtype),
+        )
+        assert np.dtype(result["elevation_deg"].dtype) == np.dtype(dtype)
+
+
+def test_trj1_legacy_input_is_float32_and_auto_selects_float32(tmp_path):
+    path = tmp_path / "legacy_trj1.trj"
+    positions = np.asarray([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float64)
+    writer = TrajectoryManager(
+        str(path), particle_types=np.asarray([1, 3], dtype=np.uint8),
+        dt_frame=1.0, version=1, precision="float64",
+    )
+    writer.write_step(positions)
+    writer.close()
+
+    source = TrajectorySource(path)
+    assert source.version == 1
+    assert source.position_dtype == np.dtype("<f4")
+    assert source.execution_precision == "float32"
+    np.testing.assert_array_equal(
+        next(source.iter_batches(1)).positions_m[0], positions.astype(np.float32)
+    )
