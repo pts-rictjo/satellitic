@@ -65,3 +65,37 @@ positions = reader.get_frame(0)
 JAX frame conversion preserves the stored dtype. The package enables JAX x64
 when JAX is available, so float64 trajectories can be passed into float64 JAX
 kernels without an intermediate float32 conversion.
+
+
+## Analysis execution precision
+
+`TrajectorySource` and `VisibilityAnalyzer` resolve the calculation dtype once
+when a trajectory is opened. A study recipe may set `execution.precision` to:
+
+- `"auto"` (default): use the dtype declared by the trajectory header;
+- `"float32"`: convert each requested frame chunk to float32;
+- `"float64"`: convert each requested frame chunk to float64.
+
+For example:
+
+```json
+"execution": {
+  "chunk_frames": 128,
+  "precision": "auto"
+}
+```
+
+The analysis result reports both `trajectory_storage_precision` and
+`execution_precision`. The effective precision used for the relative-position
+quantization guard is the lower of those two precisions. Promoting a float32
+trajectory to float64 improves subsequent arithmetic but cannot reconstruct
+coordinate bits discarded when the trajectory was written. For large absolute
+coordinates, the quantization guard may therefore reject a float32 input even
+when the requested execution dtype is float64; use a float64 TRJX v3 file or a
+coordinate origin close to the bodies being analysed.
+
+JAX float64 support is enabled once at package import, before Satellitic's
+JAX-backed modules are imported. Per-workflow dtype selection is then explicit
+in the arrays passed to kernels; the package does not repeatedly toggle JAX's
+global precision mode while a run is in progress. Float32 remains available
+for memory-sensitive workflows and older trajectory files.
