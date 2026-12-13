@@ -101,3 +101,44 @@ yet; it is retained for the subsequent antenna-gain stage.
 - Uniform random target selection only; weighted target selection is a later
   extension.
 - No antenna, PFD, EPFD, propagation or interference calculation yet.
+
+## Radio calculation foundation
+
+`analysis.radio` provides frame-explicit local ENU transformations, tabulated
+azimuth/elevation antenna patterns, rectangular or mask-integrated spectral
+coupling, free-space path loss, received power, far-field PFD, thermal noise,
+linear-power interference aggregation, and I/N and I/S ratios. Geometry inputs
+must be expressed in one common Cartesian frame; the caller is responsible for
+transforming trajectory inertial coordinates to ECEF when using local ENU
+patterns. Ground station locations in the scenario remain geodetic.
+
+The pyitu boundary is `apply_pyitu_attenuation(model=...)`. A model adapter must
+return attenuation in dB and receives frequency, elevation, location and height
+as named inputs. The callable is injected deliberately: a concrete P.676/P.618
+adapter must be bound to the exact installed pyitu release and its public API;
+there is no silent zero-loss fallback. The current increment does not yet add
+end-to-end trajectory-to-radio evaluation or JAX kernels for these radio
+operators.
+
+For mask-based spectral coupling, TX `emission_mask` bins specify offset,
+width and PSD in dBW/Hz; RX `filter_mask` bins specify offset, width and gain
+dB. The result is integrated received spectral power (W) for the supplied
+spectral-density reference. Without masks, the helper returns rectangular
+occupied-band overlap in Hz.
+
+### pyitu 0.12 integration
+
+When `pyitu>=0.12.0` is installed, `pyitu_p676_batch` calls its NumPy P.676-13
+batched path integrator (GHz, hPa, K, km), and
+`pyitu_p838_rain_specific_attenuation` calls P.838-3 `rain_gamma` (GHz,
+mm/h, dB/km). P.838 output is *specific attenuation*, not total path loss;
+a rain-path model must supply the effective rain path length before it is used
+in a link budget. P.676 requires atmospheric segment states or a prepared
+atmosphere source; this increment exposes the batch kernel but does not yet
+construct curved/refracted atmospheric rays from each satellite-ground link.
+
+`inertial_to_body_fixed` implements the inverse Rodrigues rotation associated
+with the scenario's fixed inertial spin axis and uniform rotation. It should be
+used on trajectory positions before local ENU azimuth/elevation calculations.
+The current body model remains the scenario's spherical/uniform-rotation model;
+no ellipsoidal geodesy, precession, nutation or polar motion is implied.
