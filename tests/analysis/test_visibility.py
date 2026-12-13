@@ -132,3 +132,34 @@ def test_large_absolute_float64_coordinates_are_accepted(tmp_path):
     result = VisibilityAnalyzer(scenario, study).run()
     assert result['frames'] == 1
     assert result['estimated_relative_position_quantization_m'] < 2.0
+
+
+def test_study_execution_precision_auto_and_explicit_float64(tmp_path):
+    _, scenario_data, study_data = _write_fixture(tmp_path, dtype=np.float32)
+    scenario_data['simulation']['trajectory'] = str(tmp_path / 'mini.trj')
+    scenario = AnalysisScenario.from_json(scenario_data)
+
+    automatic = StudyRecipe.from_json(study_data)
+    analyzer = VisibilityAnalyzer(scenario, automatic)
+    assert analyzer.trajectory.position_dtype == np.dtype('<f4')
+    assert analyzer.trajectory.execution_precision == 'float32'
+
+    study_data['execution']['precision'] = 'float64'
+    explicit = StudyRecipe.from_json(study_data)
+    analyzer64 = VisibilityAnalyzer(scenario, explicit)
+    assert analyzer64.trajectory.position_dtype == np.dtype('<f4')
+    assert analyzer64.trajectory.execution_precision == 'float64'
+    result = analyzer64.run()
+    assert result['trajectory_storage_precision'] == 'float32'
+    assert result['execution_precision'] == 'float64'
+
+
+def test_study_rejects_unknown_execution_precision():
+    import pytest
+    study = {
+        'schema': 'satellitic.study', 'schema_version': 1,
+        'visibility': {'service_elevation_min_deg': 10},
+        'execution': {'precision': 'float16'},
+    }
+    with pytest.raises(ValueError, match='execution.precision'):
+        StudyRecipe.from_json(study)
