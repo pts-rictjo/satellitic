@@ -1140,7 +1140,7 @@ if __name__ == '__main__' :
     print( constellations[which_system] )
 
 
-    from satellitic.constellation import SRSDatabase, get_active_constellations
+    from .constellation import SRSDatabase, get_active_constellations
 
     path_ = '../../Data/Satellit/SRS/srs3048/'
 

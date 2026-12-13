@@ -30,7 +30,6 @@ TYPE_OTHER      = celestial_types['Other']
 bUseJax = False
 try :
         import jax
-        jax.config.update("jax_enable_x64", True)
         bUseJax = True
 except ImportError:
         bUseJax = False
