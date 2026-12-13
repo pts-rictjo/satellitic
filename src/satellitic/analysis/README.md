@@ -2,7 +2,7 @@
 
 This package performs trajectory-driven geometric visibility and co-frequency
 satellite counting. It does **not** read TLEs and does **not** call SGP4. The
-legacy TLE helpers remain available behind the optional `pip install .[tle]`
+legacy TLE helpers remain available behind the optional `pip install .[external]`
 extra; SGP4 is no longer imported by the core analysis or simulator initialisation.
 Planet and satellite positions are read from the same TRJ1/TRJX trajectory;
 satellite positions are made planet-relative by subtracting the planet-centre
@@ -42,9 +42,17 @@ include precession, nutation, polar motion or ellipsoidal geodesy.
 from satellitic.analysis import AnalysisScenario, StudyRecipe, VisibilityAnalyzer
 
 scenario = AnalysisScenario.from_json("examples/analysis_scenario.json")
-study = StudyRecipe.from_json("examples/analysis_study.json")
+study = StudyRecipe.from_json("examples/analysis_study.json")  # execution.precision: auto/float32/float64
 result = VisibilityAnalyzer(scenario, study).run()
 ```
+
+## Numeric precision
+
+The study input `execution.precision` is resolved once from the TRJ header
+when set to `"auto"`; it can also explicitly request `"float32"` or
+`"float64"`. The result records both the stored and calculation precision.
+Float64 promotion cannot recover information already quantized in a float32
+trajectory, so the geometry quantization guard remains active.
 
 ## Counts
 

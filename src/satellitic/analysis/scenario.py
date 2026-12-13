@@ -168,6 +168,7 @@ class StudyRecipe:
     assignment_sampling: str
     max_position_quantization_m: float
     pointing_overrides: tuple[dict[str, Any], ...]
+    execution_precision: str
 
     @classmethod
     def from_json(cls, source, *, planet_definition=None):
@@ -177,6 +178,9 @@ class StudyRecipe:
         study, execution = raw.get('study', {}), raw.get('execution', {})
         vis = raw.get('visibility', {})
         chunk, seed = execution.get('chunk_frames', 128), execution.get('seed', 0)
+        precision = execution.get('precision', 'auto')
+        if precision not in ('auto', 'float32', 'float64'):
+            raise ScenarioError("execution.precision must be 'auto', 'float32' or 'float64'")
         mc = execution.get('realizations', 100)
         if isinstance(chunk, bool) or not isinstance(chunk, int) or chunk < 1: raise ScenarioError('chunk_frames must be positive integer')
         if isinstance(seed, bool) or not isinstance(seed, int): raise ScenarioError('seed must be integer')
@@ -194,4 +198,4 @@ class StudyRecipe:
         victim = _number(vis.get('victim_visibility_min_deg', 0.0), 'visibility.victim_visibility_min_deg')
         if not -90 <= service <= 90 or not -90 <= victim <= 90: raise ScenarioError('Elevation limits must be in [-90,90] degrees')
         return cls(raw, path, str(study.get('name', study.get('id', 'unnamed'))), chunk, seed,
-                   service, victim, mc, sampling, max_quant, pointing_overrides)
+                   service, victim, mc, sampling, max_quant, pointing_overrides, precision)

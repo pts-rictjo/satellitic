@@ -24,9 +24,9 @@ class TrajectoryBatch:
     frame_start: int
     frame_stop: int
     time_s: np.ndarray
-    positions_m: np.ndarray       # (nframe, nparticle, 3), float32/float64 memmap view
-    velocities_m_s: np.ndarray | None
-    masses_kg: np.ndarray | None
+    positions_m: np.ndarray       # (nframe, nparticle, 3), resolved execution dtype
+    velocities_m_s: np.ndarray | None  # resolved execution dtype
+    masses_kg: np.ndarray | None      # resolved execution dtype
     frame_types: np.ndarray | None
 
 
@@ -38,7 +38,19 @@ class TrajectorySource:
     FLAG_DYN = 1 << 4
     FLAG_FLOAT64 = 1 << 5
 
-    def __init__(self, trajectory, metadata=None, ledger=None):
+    def __init__(self, trajectory, metadata=None, ledger=None, *, precision="auto"):
+        """Open a trajectory and resolve its execution dtype exactly once.
+
+        ``precision`` is ``"auto"`` (match the on-disk floating-point format),
+        ``"float32"`` or ``"float64"``.  The storage dtype remains available
+        as ``position_dtype``; ``execution_dtype`` controls arrays yielded by
+        ``iter_batches``.  Promoting float32 storage cannot restore precision
+        already lost during writing, which is why quantization checks use the
+        lower precision of storage and execution.
+        """
+        if precision not in ("auto", "float32", "float64"):
+            raise TrajectoryError("precision must be 'auto', 'float32' or 'float64'")
+        self.requested_precision = precision
         self.path = Path(trajectory).expanduser().resolve()
         if not self.path.is_file():
             raise FileNotFoundError(self.path)
@@ -47,6 +59,13 @@ class TrajectorySource:
         self.metadata = self._load_json(self.metadata_path, required=False)
         self.ledger = self._load_json(self.ledger_path, required=False)
         self._open_memmap()
+        resolved = self.position_dtype.name if precision == "auto" else precision
+        self.execution_dtype = np.dtype("<f8" if resolved == "float64" else "<f4")
+        self.execution_precision = self.execution_dtype.name
+        self.effective_precision_dtype = np.dtype(
+            "<f4" if (self.position_dtype.itemsize < 8 or self.execution_dtype.itemsize < 8)
+            else "<f8"
+        )
         self._load_particle_index()
         self._validate_sidecars()
 
@@ -192,7 +211,7 @@ class TrajectorySource:
         """Estimate subtraction resolution from the stored floating-point dtype."""
         values = np.asarray(absolute_positions)
         scale = float(np.max(np.abs(values))) if values.size else 0.0
-        if self.position_dtype == np.dtype('<f4'):
+        if self.effective_precision_dtype == np.dtype('<f4'):
             ulp = float(np.spacing(np.float32(scale))) if scale else float(np.finfo(np.float32).tiny)
         else:
             ulp = float(np.spacing(np.float64(scale))) if scale else float(np.finfo(np.float64).tiny)
@@ -208,9 +227,9 @@ class TrajectorySource:
             yield TrajectoryBatch(
                 start, stop,
                 np.arange(start, stop, dtype=np.float64) * self.dt_frame,
-                self.positions[sl],
-                None if self.velocities is None else self.velocities[sl],
-                None if self.masses is None else self.masses[sl],
+                np.asarray(self.positions[sl], dtype=self.execution_dtype),
+                None if self.velocities is None else np.asarray(self.velocities[sl], dtype=self.execution_dtype),
+                None if self.masses is None else np.asarray(self.masses[sl], dtype=self.execution_dtype),
                 None if self.frame_types is None else self.frame_types[sl],
             )
 

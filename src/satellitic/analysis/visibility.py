@@ -28,12 +28,12 @@ class VisibilityBatchResult:
     selected_target_index: np.ndarray     # (realization, frame, satellite), -1 if inactive
 
 
-def _rotate_body_to_inertial(vectors, times, orientation):
+def _rotate_body_to_inertial(vectors, times, orientation, *, dtype=np.float64):
     """Rodrigues rotation around a fixed inertial spin axis; vectors (G,3)."""
-    axis = np.asarray(orientation.spin_axis_inertial, dtype=np.float64)
-    theta = orientation.prime_meridian_angle_rad + orientation.angular_rate_rad_s * np.asarray(times)
+    axis = np.asarray(orientation.spin_axis_inertial, dtype=dtype)
+    theta = orientation.prime_meridian_angle_rad + orientation.angular_rate_rad_s * np.asarray(times, dtype=dtype)
     # output (T,G,3); Rodrigues formula supports negative angular rate too.
-    v = np.broadcast_to(np.asarray(vectors, dtype=np.float64), (len(theta),) + np.shape(vectors))
+    v = np.broadcast_to(np.asarray(vectors, dtype=dtype), (len(theta),) + np.shape(vectors))
     c, s = np.cos(theta)[:, None, None], np.sin(theta)[:, None, None]
     ax = axis[None, None, :]
     cross = np.cross(ax, v)
@@ -41,11 +41,13 @@ def _rotate_body_to_inertial(vectors, times, orientation):
     return v*c + cross*s + ax*dot*(1.0-c)
 
 
-def _ground_body_fixed(scenario):
+def _ground_body_fixed(scenario, *, dtype=np.float64):
     points = scenario.ground_points
-    lon = np.deg2rad([p.longitude_deg for p in points])
-    lat = np.deg2rad([p.latitude_deg for p in points])
-    radius = scenario.reference_radius_m + np.asarray([p.height_m for p in points])
+    lon = np.deg2rad(np.asarray([p.longitude_deg for p in points], dtype=dtype))
+    lat = np.deg2rad(np.asarray([p.latitude_deg for p in points], dtype=dtype))
+    radius = np.asarray(scenario.reference_radius_m, dtype=dtype) + np.asarray(
+        [p.height_m for p in points], dtype=dtype
+    )
     return np.stack((radius*np.cos(lat)*np.cos(lon),
                      radius*np.cos(lat)*np.sin(lon),
                      radius*np.sin(lat)), axis=-1)
@@ -82,8 +84,11 @@ def _bands_overlap(a, b, tolerance_hz=0.0):
 class VisibilityAnalyzer:
     def __init__(self, scenario: AnalysisScenario, study: StudyRecipe):
         self.scenario, self.study = scenario, study
-        self.trajectory = TrajectorySource(scenario.trajectory_path,
-                                           scenario.metadata_path, scenario.ledger_path)
+        self.trajectory = TrajectorySource(
+            scenario.trajectory_path, scenario.metadata_path, scenario.ledger_path,
+            precision=study.execution_precision,
+        )
+        self.execution_dtype = self.trajectory.execution_dtype
         self.planet_index = self.trajectory.primary_body_index(scenario.primary_body)
         self.satellite_indices = self.trajectory.selected_satellite_indices(
             scenario.satellite_parent, scenario.satellite_ids)
@@ -91,7 +96,7 @@ class VisibilityAnalyzer:
                                 for i in self.satellite_indices]
         if any(not x for x in self.satellite_names):
             raise ValueError('Ledger particle names are required for satellite assignments')
-        self.ground_body = _ground_body_fixed(scenario)
+        self.ground_body = _ground_body_fixed(scenario, dtype=self.execution_dtype)
         self.ground_allowed = np.asarray([p.allowed for p in scenario.ground_points], dtype=bool)
         self.tx_station_ids = []
         self.tx_bands = []
@@ -128,7 +133,7 @@ class VisibilityAnalyzer:
         service_min = self.study.service_elevation_min_deg
         victim_min = self.study.victim_visibility_min_deg
         for batch in self.trajectory.iter_batches(self.study.chunk_frames):
-            pos = np.asarray(batch.positions_m, dtype=np.float64)
+            pos = np.asarray(batch.positions_m, dtype=self.execution_dtype)
             relevant = pos[:, np.concatenate(([self.planet_index], self.satellite_indices)), :]
             quantization = self.trajectory.estimate_relative_position_quantization_m(relevant)
             self.max_estimated_quantization_m = max(self.max_estimated_quantization_m, quantization)
@@ -144,8 +149,10 @@ class VisibilityAnalyzer:
             sats = pos[:, self.satellite_indices, :]
             # Both vectors are from the same TRJ file and same inertial frame.
             sat_rel = sats - planet[:, None, :]
-            ground_rot = _rotate_body_to_inertial(self.ground_body, batch.time_s,
-                                                   self.scenario.orientation)
+            ground_rot = _rotate_body_to_inertial(
+                self.ground_body, batch.time_s, self.scenario.orientation,
+                dtype=self.execution_dtype,
+            )
             elevation = _elevation_matrix(sat_rel, ground_rot)
             visible = elevation >= victim_min
             service = (elevation >= service_min) & self.ground_allowed[None, :, None]
@@ -226,6 +233,8 @@ class VisibilityAnalyzer:
             'scenario': self.scenario.name,
             'study': self.study.name,
             'trajectory': str(self.trajectory.path),
+            'trajectory_storage_precision': self.trajectory.position_dtype.name,
+            'execution_precision': self.trajectory.execution_precision,
             'frames': frames,
             'satellite_count': ns,
             'ground_point_count': ng,
