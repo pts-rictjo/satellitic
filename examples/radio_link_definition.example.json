@@ -1,0 +1,57 @@
+{
+  "radio_systems": {
+    "NGSO_TX_SYSTEM": {"role": "transmitter", "station_id": "NGSO_TX"},
+    "FS_RX_SYSTEM": {"role": "receiver", "station_id": "FS_RX"}
+  },
+  "satellites": {
+    "SAT-001": {"radio_systems": ["NGSO_TX_SYSTEM"]}
+  },
+  "antennas": {
+    "space_tx_pattern": {"pattern": {"type": "constant", "gain_dbi": 35.0}},
+    "ground_rx_pattern": {"pattern": {"type": "constant", "gain_dbi": 42.0}}
+  },
+  "stations": {
+    "NGSO_TX": {
+      "transmitter": {
+        "frequency_hz": 80000000000.0,
+        "bandwidth_hz": 100000000.0,
+        "power_dbw": 10.0
+      },
+      "antenna": {"antenna_id": "space_tx_pattern"}
+    },
+    "FS_RX": {
+      "receiver": {
+        "frequency_hz": 80000000000.0,
+        "bandwidth_hz": 100000000.0,
+        "noise_figure_db": 4.0
+      },
+      "antenna": {"antenna_id": "ground_rx_pattern"}
+    }
+  },
+  "links": [
+    {
+      "id": "ngso_to_fs_rx",
+      "type": "satellite_to_ground",
+      "role": "interference",
+      "satellite_group": "ngso_candidates",
+      "transmitter_radio_system_id": "NGSO_TX_SYSTEM",
+      "receiver_radio_system_id": "FS_RX_SYSTEM",
+      "ground_point_ids": ["site_1"],
+      "propagation_model": "p676_site_path"
+    }
+  ],
+  "protection_criteria": [
+    {
+      "id": "short_term_in",
+      "type": "interference_to_noise",
+      "threshold_db": -10.0,
+      "time_percentage": 0.1
+    },
+    {
+      "id": "long_term_is",
+      "type": "interference_to_signal",
+      "threshold_db": -20.0,
+      "time_percentage": 20.0
+    }
+  ]
+}
