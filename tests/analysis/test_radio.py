@@ -87,3 +87,21 @@ def test_partial_spectral_mask_configuration_is_rejected():
                                 'psd_dbw_per_hz': -100}]},
             {'frequency_hz': 10e9, 'bandwidth_hz': 20e6},
         )
+
+
+def test_radio_link_api_applies_reusable_ngso_gso_avoidance_mask():
+    from satellitic.analysis import apply_ngso_gso_avoidance
+
+    # Observer at the origin; one candidate shares the GSO direction and one
+    # is separated by more than the configured five-degree exclusion angle.
+    candidates = np.asarray([[[1.0, 0.0, 0.0], [1.0, 0.2, 0.0]]])
+    comparisons = np.asarray([[[10.0, 0.0, 0.0]]])
+    observers = np.zeros((1, 1, 3))
+    initial = np.ones((1, 1, 2), dtype=bool)
+    filtered, diagnostics = apply_ngso_gso_avoidance(
+        initial, candidates, comparisons, observers, 5.0,
+        candidate_chunk_size=1, backend='numpy',
+    )
+    np.testing.assert_array_equal(filtered, [[[False, True]]])
+    np.testing.assert_array_equal(diagnostics.keep_mask, filtered)
+    assert diagnostics.backend == 'numpy'

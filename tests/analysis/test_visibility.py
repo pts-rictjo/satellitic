@@ -277,3 +277,458 @@ def test_geometry_baseline_visibility_threshold_defaults_to_service_threshold(tm
     # The fixture satellite is directly overhead (90 degrees elevation).
     assert result['statistics']['nco'][0]['mean'] == 1.0
     assert result['statistics']['nvis'][0]['mean'] == 1.0
+
+
+def test_satellite_group_name_contains_is_case_insensitive(tmp_path):
+    path, _, _ = _write_fixture(tmp_path)
+    source = TrajectorySource(path)
+    indices = source.resolve_satellite_group({
+        'selection': {'parent': 'Earth', 'types': ['Satellite'], 'name_contains': 'sat-'}
+    })
+    np.testing.assert_array_equal(indices, [1])
+
+
+def _write_ngso_gso_fixture(tmp_path):
+    radius = 6378137.0
+    positions = np.asarray([[
+        [0.0, 0.0, 0.0],
+        [radius + 600e3, 0.0, 0.0],       # NGSO-A: same apparent direction as GSO
+        [radius + 600e3, 100e3, 0.0],     # NGSO-B: outside a 5 degree avoidance cone
+        [radius + 35786e3, 0.0, 0.0],    # GSO-1
+    ]], dtype='<f8')
+    path = tmp_path / 'avoidance.trj'
+    flags = 1 | 2 | (1 << 5)
+    with path.open('wb') as f:
+        f.write(b'TRJX')
+        f.write(struct.pack('<iiiid', 3, flags, 4, 1, 10.0))
+        f.write(np.asarray([1, 3, 3, 3], dtype=np.uint8).tobytes())
+        f.write(positions.tobytes())
+        f.write(np.zeros_like(positions).tobytes())
+    particles = [
+        {'index': 0, 'name': 'Earth', 'type': 'Planet'},
+        {'index': 1, 'name': 'NGSO-A', 'type': 'Satellite'},
+        {'index': 2, 'name': 'NGSO-B', 'type': 'Satellite'},
+        {'index': 3, 'name': 'GSO-1', 'type': 'Satellite'},
+    ]
+    (tmp_path / 'avoidance.meta.json').write_text(json.dumps({'particle_count': 4, 'particles': particles}))
+    ledger = {
+        'particle_count': 4, 'units': {'position': 'm'}, 'particles': particles,
+        'interaction_ledger': {'satellite_parent_links': [
+            {'parent_name': 'Earth', 'parent_index': 0, 'satellite_indices': [1, 2, 3]}
+        ]}
+    }
+    (tmp_path / 'avoidance.ledger.json').write_text(json.dumps(ledger))
+    scenario = {
+        'schema': 'satellitic.scenario', 'schema_version': 2,
+        'scenario': {'name': 'NGSO-GSO avoidance test'},
+        'simulation': {'trajectory': str(path)},
+        'environment': {
+            'primary_body': 'Earth', 'body_shape': 'sphere', 'reference_radius_m': radius,
+            'body_orientation': {'model': 'uniform_rotation', 'spin_axis_inertial': [0, 0, 1],
+                                 'angular_rate_rad_s': 0.0, 'prime_meridian_angle_rad': 0.0}
+        },
+        'selection': {'satellite_group': 'ngso'},
+        'terrestrial_points': [
+            {'id': 'GS0', 'longitude_deg': 0, 'latitude_deg': 0},
+            {'id': 'GS90', 'longitude_deg': 90, 'latitude_deg': 0},
+        ],
+        'satellite_groups': {
+            'ngso': {'selection': {'parent': 'Earth', 'types': ['Satellite'], 'name_contains': 'NGSO'}},
+            'gso': {'selection': {'parent': 'Earth', 'types': ['Satellite'], 'name_contains': 'GSO-1'}}
+        },
+        'baseline': {'minimum_elevation_deg': 0, 'visibility_elevation_deg': 0,
+                     'ngso_gso_avoidance': {'angle_deg': 5.0, 'gso_group': 'gso',
+                                            'candidate_chunk_size': 1}}
+    }
+    return scenario
+
+
+def test_baseline_ngso_gso_avoidance_is_per_terrestrial_point_and_frame(tmp_path):
+    from satellitic.analysis import BaselineAnalyzer
+    scenario_data = _write_ngso_gso_fixture(tmp_path)
+    analyzer = BaselineAnalyzer(AnalysisScenario.from_json(scenario_data), chunk_frames=1)
+    batch = next(analyzer.iter_results())
+    # NGSO-A is inside the 5-degree cone; NGSO-B remains outside it.
+    np.testing.assert_array_equal(batch.avoidance_keep_mask[0, 0], [False, True])
+    np.testing.assert_array_equal(batch.avoidance_keep_mask[0, 1], [True, True])
+    np.testing.assert_array_equal(batch.nco[0], [1, 0])
+    result = analyzer.run()
+    assert result['ngso_gso_avoidance']['enabled'] is True
+    assert result['ngso_gso_avoidance']['gso_satellite_count'] == 1
+    assert result['statistics']['nvis'][0]['mean'] == 1.0
+    assert result['statistics']['ngso_excluded_by_avoidance'][0]['mean'] == 1.0
+    assert result['statistics']['ngso_excluded_by_avoidance'][1]['mean'] == 0.0
+
+
+def test_satellite_group_include_cannot_bypass_name_tag(tmp_path):
+    path, _, _ = _write_fixture(tmp_path)
+    source = TrajectorySource(path)
+    indices = source.resolve_satellite_group({
+        'selection': {'parent': 'Earth', 'types': ['Satellite'],
+                      'name_contains': 'OTHER', 'include': ['SAT-1']}
+    })
+    assert indices.size == 0
+
+
+def _write_interleaved_population_fixture(tmp_path):
+    """TRJ columns deliberately interleave selected and unrelated populations."""
+    radius = 6378137.0
+    positions = np.asarray([[
+        [0.0, 0.0, 0.0],                    # 0 Earth
+        [radius + 600e3, 0.0, 0.0],          # 1 NGSO-A
+        [0.0, radius + 100e3, 0.0],         # 2 Moon (unselected)
+        [radius + 600e3, 100e3, 0.0],       # 3 NGSO-B
+        [radius + 35786e3, 0.0, 0.0],       # 4 GSO-1
+        [2.3e7, 0.0, 0.0],                 # 5 Mars
+        [2.3e7 + 900e3, 0.0, 100e3],       # 6 Mars satellite (unselected)
+    ]], dtype='<f8')
+    path = tmp_path / 'interleaved.trj'
+    flags = 1 | 2 | (1 << 5)
+    with path.open('wb') as f:
+        f.write(b'TRJX')
+        f.write(struct.pack('<iiiid', 3, flags, 7, 1, 10.0))
+        f.write(np.asarray([1, 3, 2, 3, 3, 1, 3], dtype=np.uint8).tobytes())
+        f.write(positions.tobytes())
+        f.write(np.zeros_like(positions).tobytes())
+    particles = [
+        {'index': 0, 'name': 'Earth', 'type': 'Planet', 'type_id': 1},
+        {'index': 1, 'name': 'NGSO-A', 'type': 'Satellite', 'type_id': 3},
+        {'index': 2, 'name': 'Moon', 'type': 'Moon', 'type_id': 2},
+        {'index': 3, 'name': 'NGSO-B', 'type': 'Satellite', 'type_id': 3},
+        {'index': 4, 'name': 'GSO-1', 'type': 'Satellite', 'type_id': 3},
+        {'index': 5, 'name': 'Mars', 'type': 'Planet', 'type_id': 1},
+        {'index': 6, 'name': 'MARS-SAT', 'type': 'Satellite', 'type_id': 3},
+    ]
+    (tmp_path / 'interleaved.meta.json').write_text(json.dumps({'particle_count': 7, 'particles': particles}))
+    ledger = {
+        'particle_count': 7, 'units': {'position': 'm'}, 'particles': particles,
+        'interaction_ledger': {'satellite_parent_links': [
+            {'parent_name': 'Earth', 'parent_index': 0, 'satellite_indices': [1, 3, 4]},
+            {'parent_name': 'Mars', 'parent_index': 5, 'satellite_indices': [6]},
+        ]}
+    }
+    (tmp_path / 'interleaved.ledger.json').write_text(json.dumps(ledger))
+    return path, positions
+
+
+def test_trajectory_batch_reads_only_requested_global_particle_columns(tmp_path):
+    path, positions = _write_interleaved_population_fixture(tmp_path)
+    source = TrajectorySource(path)
+    batch = next(source.iter_batches(1, particle_indices=np.asarray([4, 1], dtype=np.int64)))
+    np.testing.assert_array_equal(batch.particle_indices, [4, 1])
+    np.testing.assert_array_equal(batch.positions_m[0], positions[0, [4, 1]])
+    assert batch.positions_m.shape == (1, 2, 3)
+
+
+def test_baseline_group_indices_map_to_global_trj_columns_not_subset_offsets(tmp_path):
+    from satellitic.analysis import BaselineAnalyzer
+    path, _ = _write_interleaved_population_fixture(tmp_path)
+    scenario_data = {
+        'schema': 'satellitic.scenario', 'schema_version': 2,
+        'scenario': {'name': 'interleaved-index-audit'},
+        'simulation': {'trajectory': str(path)},
+        'environment': {
+            'primary_body': 'Earth', 'body_shape': 'sphere', 'reference_radius_m': 6378137.0,
+            'body_orientation': {'model': 'uniform_rotation', 'spin_axis_inertial': [0, 0, 1],
+                                 'angular_rate_rad_s': 0.0, 'prime_meridian_angle_rad': 0.0}
+        },
+        'selection': {'satellite_group': 'ngso'},
+        'terrestrial_points': [{'id': 'GS0', 'longitude_deg': 0, 'latitude_deg': 0}],
+        'satellite_groups': {
+            'ngso': {'selection': {'parent': 'Earth', 'name_contains': 'NGSO'}},
+            'gso': {'selection': {'parent': 'Earth', 'name_contains': 'GSO-1'}},
+        },
+        'baseline': {'minimum_elevation_deg': 0, 'visibility_elevation_deg': 0,
+                     'ngso_gso_avoidance': {'angle_deg': 5.0, 'gso_group': 'gso',
+                                            'candidate_chunk_size': 1, 'backend': 'numpy'}}
+    }
+    analyzer = BaselineAnalyzer(AnalysisScenario.from_json(scenario_data), chunk_frames=1)
+    np.testing.assert_array_equal(analyzer.satellite_indices, [1, 3])
+    np.testing.assert_array_equal(analyzer.gso_indices, [4])
+    # The unrelated Moon (2), Mars (5), and Mars satellite (6) are not read.
+    np.testing.assert_array_equal(analyzer._trajectory_read_indices, [0, 1, 3, 4])
+    batch = next(analyzer.trajectory.iter_batches(
+        1, particle_indices=analyzer._trajectory_read_indices
+    ))
+    np.testing.assert_array_equal(batch.particle_indices, [0, 1, 3, 4])
+    result = analyzer.run()
+    assert result['satellite_count'] == 2
+    assert result['ngso_gso_avoidance']['gso_satellite_count'] == 1
+    assert result['statistics']['ngso_excluded_by_avoidance'][0]['mean'] == 1.0
+
+
+def test_jax_avoidance_matches_numpy_reference_for_padded_chunks():
+    import pytest
+    pytest.importorskip('jax')
+    from satellitic.analysis.visibility import _ngso_gso_avoidance_keep_mask
+    rng = np.random.default_rng(42)
+    candidates = rng.normal(size=(2, 17, 3)).astype(np.float64) * 1.0e6
+    gsos = rng.normal(size=(2, 5, 3)).astype(np.float64) * 2.0e7
+    grounds = np.zeros((2, 3, 3), dtype=np.float64)
+    # Keep every LOS non-zero and compare multiple frames/stations.
+    grounds[:, :, 0] = 6.4e6
+    ref = _ngso_gso_avoidance_keep_mask(
+        candidates, gsos, grounds, 4.5, candidate_chunk_size=6, backend='numpy'
+    )
+    got = _ngso_gso_avoidance_keep_mask(
+        candidates, gsos, grounds, 4.5, candidate_chunk_size=6, backend='jax'
+    )
+    np.testing.assert_array_equal(got, ref)
+
+
+def test_visibility_analyzer_reads_only_selected_satellite_columns(tmp_path):
+    from satellitic.analysis import StudyRecipe, VisibilityAnalyzer
+    path, _ = _write_interleaved_population_fixture(tmp_path)
+    scenario_data = {
+        'schema': 'satellitic.scenario', 'schema_version': 2,
+        'scenario': {'name': 'visibility-index-audit'},
+        'simulation': {'trajectory': str(path)},
+        'environment': {
+            'primary_body': 'Earth', 'body_shape': 'sphere', 'reference_radius_m': 6378137.0,
+            'body_orientation': {'model': 'uniform_rotation', 'spin_axis_inertial': [0, 0, 1],
+                                 'angular_rate_rad_s': 0.0, 'prime_meridian_angle_rad': 0.0}
+        },
+        'selection': {'satellite_group': 'ngso'},
+        'terrestrial_points': [{'id': 'GS0', 'longitude_deg': 0, 'latitude_deg': 0,
+                                'receiver_station_ids': ['RX0']}],
+        'satellite_groups': {'ngso': {'selection': {'parent': 'Earth', 'name_contains': 'NGSO'}}},
+        'stations': {
+            'RX0': {'receiver': {'frequency_hz': 10e9, 'bandwidth_hz': 10e6}},
+            'TXA': {'transmitter': {'frequency_hz': 10e9, 'bandwidth_hz': 10e6}},
+            'TXB': {'transmitter': {'frequency_hz': 10e9, 'bandwidth_hz': 10e6}},
+        },
+        'satellite_station_assignments': {'NGSO-A': ['TXA'], 'NGSO-B': ['TXB']},
+    }
+    study_data = {
+        'schema': 'satellitic.study', 'schema_version': 1,
+        'study': {'name': 'sparse-read-test'},
+        'visibility': {'service_elevation_min_deg': 0, 'victim_visibility_min_deg': 0},
+        'geometry': {'max_position_quantization_m': 2.0},
+        'execution': {'chunk_frames': 1, 'realizations': 1, 'assignment_sampling': 'per_frame', 'seed': 1},
+    }
+    analyzer = VisibilityAnalyzer(AnalysisScenario.from_json(scenario_data),
+                                  StudyRecipe.from_json(study_data))
+    np.testing.assert_array_equal(analyzer.satellite_indices, [1, 3])
+    np.testing.assert_array_equal(analyzer._trajectory_read_indices, [0, 1, 3])
+    result = next(analyzer.iter_results())
+    assert result.elevation_deg.shape == (1, 1, 2)
+
+
+def test_ledger_parent_index_mismatch_is_rejected(tmp_path):
+    import pytest
+    from satellitic.analysis.trajectory import TrajectoryError
+    path, _, _ = _write_fixture(tmp_path)
+    ledger_path = path.with_suffix('.ledger.json')
+    ledger = json.loads(ledger_path.read_text())
+    ledger['interaction_ledger']['satellite_parent_links'][0]['parent_index'] = 1
+    ledger_path.write_text(json.dumps(ledger))
+    with pytest.raises(TrajectoryError, match='parent_index'):
+        TrajectorySource(path)
+
+
+def test_satellite_group_uses_trj_header_type_when_sidecar_type_is_absent(tmp_path):
+    path, _, _ = _write_fixture(tmp_path)
+    meta_path = path.with_suffix('.meta.json')
+    ledger_path = path.with_suffix('.ledger.json')
+    for sidecar in (meta_path, ledger_path):
+        data = json.loads(sidecar.read_text())
+        for particle in data.get('particles', []):
+            if particle.get('index') == 1:
+                particle.pop('type', None)
+                particle.pop('type_id', None)
+        sidecar.write_text(json.dumps(data))
+    source = TrajectorySource(path)
+    np.testing.assert_array_equal(
+        source.resolve_satellite_group({'selection': {'parent': 'Earth'}}), [1]
+    )
+
+
+def test_avoidance_angle_boundary_is_retained_and_inside_is_excluded():
+    from satellitic.analysis.visibility import _ngso_gso_avoidance_keep_mask
+    angle = np.deg2rad(5.0)
+    candidates = np.asarray([[[1.0e6, 0.0, 0.0],
+                              [1.0e6*np.cos(angle), 1.0e6*np.sin(angle), 0.0],
+                              [1.0e6*np.cos(angle*0.999), 1.0e6*np.sin(angle*0.999), 0.0]]])
+    gso = np.asarray([[[2.0e7, 0.0, 0.0]]])
+    ground = np.zeros((1, 1, 3))
+    for backend in ('numpy', 'jax'):
+        keep = _ngso_gso_avoidance_keep_mask(
+            candidates, gso, ground, 5.0, candidate_chunk_size=2, backend=backend
+        )
+        np.testing.assert_array_equal(keep[0, 0], [False, True, False])
+
+
+def test_visibility_radio_link_pipeline_applies_shared_avoidance_with_sparse_global_indices(tmp_path):
+    """The radio eligibility mask uses the same global-index mapping as baseline."""
+    path, _ = _write_interleaved_population_fixture(tmp_path)
+    scenario_data = {
+        'schema': 'satellitic.scenario', 'schema_version': 2,
+        'scenario': {'name': 'radio-link-avoidance-index-test'},
+        'simulation': {'trajectory': str(path)},
+        'environment': {
+            'primary_body': 'Earth', 'body_shape': 'sphere', 'reference_radius_m': 6378137.0,
+            'body_orientation': {'model': 'uniform_rotation', 'spin_axis_inertial': [0, 0, 1],
+                                 'angular_rate_rad_s': 0.0, 'prime_meridian_angle_rad': 0.0}
+        },
+        'selection': {'satellite_group': 'ngso'},
+        'terrestrial_points': [
+            {'id': 'GS0', 'longitude_deg': 0, 'latitude_deg': 0, 'receiver_station_ids': ['RX']}
+        ],
+        'stations': {
+            'RX': {'receiver': {'frequency_hz': 10e9, 'bandwidth_hz': 10e6}},
+            'TX': {'transmitter': {'frequency_hz': 10e9, 'bandwidth_hz': 10e6}},
+        },
+        'satellite_station_assignments': {'NGSO-A': ['TX'], 'NGSO-B': ['TX']},
+        'satellite_groups': {
+            'ngso': {'selection': {'parent': 'Earth', 'types': ['Satellite'], 'name_contains': 'NGSO'}},
+            'gso': {'selection': {'parent': 'Earth', 'types': ['Satellite'], 'name_contains': 'GSO-1'}},
+        },
+    }
+    study_data = {
+        'schema': 'satellitic.study', 'schema_version': 1,
+        'study': {'name': 'radio-link-avoidance'},
+        'visibility': {'service_elevation_min_deg': 10, 'victim_visibility_min_deg': 0},
+        'geometry': {'max_position_quantization_m': 1.0},
+        'execution': {'chunk_frames': 1, 'realizations': 2, 'seed': 3},
+        'ngso_gso_avoidance': {
+            'angle_deg': 5.0, 'gso_group': 'gso',
+            'candidate_chunk_size': 1, 'backend': 'numpy',
+        },
+    }
+    scenario = AnalysisScenario.from_json(scenario_data)
+    study = StudyRecipe.from_json(study_data)
+    analyzer = VisibilityAnalyzer(scenario, study)
+    np.testing.assert_array_equal(analyzer.satellite_indices, [1, 3])
+    np.testing.assert_array_equal(analyzer.gso_indices, [4])
+    np.testing.assert_array_equal(analyzer._trajectory_read_indices, [0, 1, 3, 4])
+
+    batch = next(analyzer.iter_results())
+    # Geometric visibility is preserved for both NGSO satellites.
+    np.testing.assert_array_equal(batch.n_visible[0], [2])
+    np.testing.assert_array_equal(batch.n_service_eligible[0], [2])
+    # NGSO-A is inside the GSO exclusion cone; NGSO-B remains radio eligible.
+    np.testing.assert_array_equal(batch.avoidance_keep_mask[0, 0], [False, True])
+    np.testing.assert_array_equal(batch.n_cofreq_direct_eligible[0], [1])
+    np.testing.assert_array_equal(batch.n_cofreq_possible[0], [1])
+    np.testing.assert_array_equal(batch.n_cofreq_active[:, 0, 0], [1, 1])
+
+    report = analyzer.preflight_report()['ngso_gso_avoidance']
+    assert report['enabled'] is True
+    assert report['gso_satellite_count'] == 1
+    assert 'visibility and service eligibility remain unchanged' in report['scope']
+
+
+def test_radio_link_pipeline_uses_resolved_global_indices_and_computes_budget(tmp_path):
+    from satellitic.analysis import RadioLinkAnalyzer
+    _, scenario_data, study_data = _write_fixture(tmp_path, dtype=np.float64)
+    scenario_data['simulation']['trajectory'] = str(tmp_path / 'mini.trj')
+    scenario_data['stations']['TX']['transmitter'].update({'power_dbw': 30.0})
+    scenario_data['stations']['RX0']['receiver'].update({'noise_figure_db': 3.0})
+    scenario_data['satellites'] = {'SAT-1': {'radio_systems': ['TX_SYS']}}
+    scenario_data['radio_systems'] = {
+        'TX_SYS': {'role': 'transmitter', 'station_id': 'TX'},
+        'RX_SYS': {'role': 'receiver', 'station_id': 'RX0'},
+    }
+    scenario_data['links'] = [{
+        'id': 'sat_to_rx0', 'type': 'satellite_to_ground', 'role': 'interference',
+        'transmitter_radio_system_id': 'TX_SYS', 'receiver_radio_system_id': 'RX_SYS',
+        'ground_point_ids': ['G0']
+    }, {
+        'id': 'wanted_to_rx0', 'type': 'satellite_to_ground', 'role': 'wanted',
+        'transmitter_radio_system_id': 'TX_SYS', 'receiver_radio_system_id': 'RX_SYS',
+        'ground_point_ids': ['G0']
+    }]
+    scenario_data['protection_criteria'] = [
+        {'id': 'in_limit', 'type': 'interference_to_noise', 'threshold_db': -10.0, 'time_percentage': 1.0},
+        {'id': 'is_limit', 'type': 'interference_to_signal', 'threshold_db': 10.0, 'time_percentage': 1.0},
+    ]
+    scenario = AnalysisScenario.from_json(scenario_data)
+    study = StudyRecipe.from_json(study_data)
+    analyzer = RadioLinkAnalyzer(scenario, study)
+    report = analyzer.preflight_report()
+    assert report['global_trj_read_indices'] == [0, 1]
+    batch = next(analyzer.iter_results())
+    assert batch.satellite_indices.tolist() == [1]
+    assert batch.visible_mask.shape == (1, 2, 1)
+    assert batch.radio_eligible_mask[0, 0, 0]
+    assert np.isfinite(batch.received_power_dbw[0, 0, 0])
+    assert np.isfinite(batch.interference_dbw[0, 0])
+    assert np.isfinite(batch.in_db[0, 0])
+    assert np.isfinite(batch.is_db[0, 0])
+    # The second point is not a receiver for this link and must not receive power.
+    assert not np.isfinite(batch.received_power_dbw[0, 1, 0])
+    summary = analyzer.run()
+    assert [x['status'] for x in summary['protection_criteria']] == ['evaluated', 'evaluated']
+    assert summary['protection_criteria'][1]['ground_points'][0]['passed'] is True
+
+
+def test_radio_link_pipeline_keeps_ngso_and_gso_global_indices_separate(tmp_path):
+    from satellitic.analysis import RadioLinkAnalyzer
+    path, _ = _write_interleaved_population_fixture(tmp_path)
+    scenario_data = {
+        'schema': 'satellitic.scenario', 'schema_version': 2,
+        'scenario': {'name': 'radio-interleaved-index-audit'},
+        'simulation': {'trajectory': str(path)},
+        'environment': {'primary_body': 'Earth', 'body_shape': 'sphere',
+            'reference_radius_m': 6378137.0,
+            'body_orientation': {'model': 'uniform_rotation', 'spin_axis_inertial': [0,0,1],
+                'angular_rate_rad_s': 0.0, 'prime_meridian_angle_rad': 0.0}},
+        'selection': {'satellite_group': 'ngso'},
+        'satellite_groups': {
+            'ngso': {'selection': {'parent': 'Earth', 'types': ['Satellite'], 'name_contains': 'NGSO'}},
+            'gso': {'selection': {'parent': 'Earth', 'types': ['Satellite'], 'name_contains': 'GSO-1'}},
+        },
+        'terrestrial_points': [{'id': 'G0', 'longitude_deg': 0.0, 'latitude_deg': 0.0,
+            'receiver_station_ids': ['RX']}],
+        'stations': {
+            'TX': {'transmitter': {'frequency_hz': 10e9, 'bandwidth_hz': 10e6, 'power_dbw': 20.0}},
+            'RX': {'receiver': {'frequency_hz': 10e9, 'bandwidth_hz': 10e6}},
+        },
+        'links': [{'id': 'ngso-to-rx', 'type': 'satellite_to_ground', 'role': 'interference',
+            'satellite_group': 'ngso', 'transmitter_station_id': 'TX',
+            'receiver_station_id': 'RX', 'ground_point_ids': ['G0']}],
+        'baseline': {'ngso_gso_avoidance': {'angle_deg': 1.0, 'gso_group': 'gso', 'backend': 'numpy'}},
+    }
+    study_data = {'schema': 'satellitic.study', 'schema_version': 1,
+        'study': {'name': 'interleaved-radio'},
+        'visibility': {'service_elevation_min_deg': 0.0, 'victim_visibility_min_deg': 0.0},
+        'execution': {'chunk_frames': 1, 'realizations': 1, 'assignment_sampling': 'per_frame', 'seed': 1}}
+    scenario = AnalysisScenario.from_json(scenario_data)
+    study = StudyRecipe.from_json(study_data)
+    analyzer = RadioLinkAnalyzer(scenario, study)
+    preflight = analyzer.preflight_report()
+    assert preflight['global_trj_read_indices'] == [0, 1, 3, 4]
+    assert preflight['link_satellite_indices']['ngso-to-rx'] == [1, 3]
+    assert preflight['gso_comparison_indices'] == [4]
+    batch = next(analyzer.iter_results())
+    assert batch.satellite_indices.tolist() == [1, 3]
+    assert batch.diagnostics['read_global_indices'] == [0, 1, 3, 4]
+    # NGSO-A is aligned with the GSO source as seen from G0 and is excluded;
+    # NGSO-B remains independently eligible.
+    assert not batch.avoidance_mask[0, 0, 0]
+    assert batch.avoidance_mask[0, 0, 1]
+
+
+def test_radio_link_pipeline_requires_and_applies_explicit_propagation_adapter(tmp_path):
+    import pytest
+    from satellitic.analysis import RadioLinkAnalyzer, RadioLinkError
+    _, scenario_data, study_data = _write_fixture(tmp_path, dtype=np.float64)
+    scenario_data['simulation']['trajectory'] = str(tmp_path / 'mini.trj')
+    scenario_data['stations']['TX']['transmitter'].update({'power_dbw': 30.0})
+    scenario_data['links'] = [{
+        'id': 'sat_to_rx0', 'type': 'satellite_to_ground', 'role': 'interference',
+        'transmitter_station_id': 'TX', 'receiver_station_id': 'RX0',
+        'ground_point_ids': ['G0'], 'propagation_model': 'test_loss'
+    }]
+    scenario = AnalysisScenario.from_json(scenario_data)
+    study = StudyRecipe.from_json(study_data)
+    with pytest.raises(RadioLinkError, match='not injected'):
+        next(RadioLinkAnalyzer(scenario, study).iter_results())
+    calls = []
+    def model(**kwargs):
+        calls.append(kwargs)
+        return np.full_like(kwargs['elevation_deg'], 3.0, dtype=float)
+    result = next(RadioLinkAnalyzer(scenario, study, propagation_models={'test_loss': model}).iter_results())
+    assert calls and calls[0]['frequency_hz'] == 10e9
+    assert np.isfinite(result.received_power_dbw[0, 0, 0])
+    assert result.diagnostics['read_global_indices'] == [0, 1]
