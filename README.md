@@ -57,29 +57,6 @@ import pandas as pd
 tdf = pd.concat( ( pd.read_csv(out['total_csv']),	pd.read_csv(out['pref_csv']), pd.read_csv(out['cofreq_csv']),	pd.read_csv(out['nvis_csv'])) )
 print ( tdf .describe() )
 ```
-### To view an orbital simulation
-Note that the streaming 3D vispy visualisation cannot handle huge amounts of satellites. Test with a small tle file and then offload to the trajectory file
-```
->>> from satellitic.external.simulation import newtonian_simulator
-ImportSuccess: HAS JAX IN ENVIRONMENT
->>> newtonian_simulator( run_parameters  = { 'dt':5e1,
-            'Nsteps':None ,
-            'steps_per_frame':100 ,
-            'mass_epsilon':None ,
-            'mass_rule':None } ,
-    satellite_topology  = {'Earth':'data/local_small_tle.txt'} )
-```
-To write a trajectory file you can specify
-```
->>> newtonian_simulator( run_parameters  = { 'dt':5e1,
-            'Nsteps':None ,
-            'steps_per_frame':100 ,
-            'mass_epsilon':None ,
-            'mass_rule':None } ,
-    satellite_topology  = {'Earth':'data/local_small_tle.txt'} ,
-    bAnimated = True , bWriteTrajectory = True,
-    trajectory_filename = "trajectory.trj", bVerbose = False )
-```
 ### Creating a TLE file from default system definitions
 In order to create TLE definitions for systems, any viable dictionary can be supplied to the below defined function. The dictionaries of the systems as defined in the [ITU defintions](https://www.itu.int/md/R23-WP5C-C-0142/en) are already included as defaults:
 ```
