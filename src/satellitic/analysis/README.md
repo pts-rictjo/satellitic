@@ -222,3 +222,181 @@ with the scenario's fixed inertial spin axis and uniform rotation. It should be
 used on trajectory positions before local ENU azimuth/elevation calculations.
 The current body model remains the scenario's spherical/uniform-rotation model;
 no ellipsoidal geodesy, precession, nutation or polar motion is implied.
+
+### Earth satellite groups and NGSO-GSO avoidance
+
+A complete Earth satellite population can be defined without enumerating IDs:
+
+```json
+"satellite_groups": {
+  "earth_satellites": {
+    "selection": {"parent": "Earth", "types": ["Satellite"]}
+  },
+  "ngso_candidates": {
+    "selection": {"parent": "Earth", "types": ["Satellite"], "name_contains": ["STARLINK", "ONEWEB"]}
+  },
+  "gso_population": {
+    "selection": {"parent": "Earth", "types": ["Satellite"], "name_contains": "GEO"}
+  }
+},
+"selection": {"satellite_group": "ngso_candidates"}
+```
+
+`name_contains` is a literal, case-insensitive substring match against the particle `name`. When a list is supplied, any matching substring is sufficient. The other selectors (parent, type, IDs and `where`) further constrain the population. `include` and `exclude` remain available for explicit exceptions; mandatory parent and name constraints are not bypassed by `include`.
+
+The geometry-only baseline can optionally apply an NGSO-GSO avoidance angle:
+
+```json
+"baseline": {
+  "minimum_elevation_deg": 10.0,
+  "visibility_elevation_deg": 0.0,
+  "ngso_gso_avoidance": {
+    "angle_deg": 5.0,
+    "gso_group": "gso_population",
+    "reference": "terrestrial_points",
+    "candidate_chunk_size": 8192,
+    "backend": "auto"
+  }
+}
+```
+
+For each frame and terrestrial point, the baseline forms topocentric line-of-sight unit vectors to the selected NGSO candidates and the configured GSO group. An NGSO candidate is excluded from NCO/NVIS counts if its apparent angular separation from any GSO satellite is strictly smaller than `angle_deg`; a candidate exactly on the boundary is retained. The test is a maximum dot-product reduction between unit vectors, avoiding `arccos` and neighbour-list construction.
+
+`backend` accepts `auto`, `jax`, or `numpy`. `auto` selects JAX when an accelerator device is available, and uses NumPy/BLAS on CPU (usually faster for this matrix workload); it falls back to NumPy if JAX cannot initialise. Explicit `backend: "jax"` is available for CPU/JAX benchmarking. The JAX implementation uses a compiled matrix operation and `lax.map` over observer and candidate chunks, with small chunk micro-batches to expose accelerator parallelism while bounding temporary memory. It uses float64 for angular arithmetic in a scoped JAX x64 context; this does not restore precision already lost in float32 TRJ storage. The NumPy implementation is the deterministic float64 reference. SciPy is not required or imported. `candidate_chunk_size` controls the candidate block size and therefore the memory/performance trade-off.
+
+The trajectory reader accepts global TRJ particle indices and gathers only the requested particle columns into each dense frame batch. Both analyzers request only their candidate satellites plus the primary body; when avoidance is enabled, they additionally request only the configured GSO comparison group. Each batch carries the corresponding global `particle_indices`, and analyzers explicitly map global indices to local batch-axis offsets. This is important: group indices always remain global TRJ columns, never offsets into a previously filtered array. Parent links are checked against the TRJ/sidecar particle index, and child indices are range-validated before selection.
+
+The avoidance filter is disabled when `ngso_gso_avoidance` is omitted. In the baseline it filters NCO/NVIS counts as before. In the radio-aware `VisibilityAnalyzer`, it filters only co-frequency radio-link eligibility (`n_cofreq_direct_eligible`, `n_cofreq_possible`, and `n_cofreq_active`); geometric visibility and service-eligibility counts remain unchanged. The reference is each terrestrial point, not the Earth centre or an NGSO satellite.
+
+For the radio-link pipeline, place the same configuration in the study recipe (top-level `ngso_gso_avoidance`, or under `radio_link.ngso_gso_avoidance`):
+
+```json
+"ngso_gso_avoidance": {
+  "angle_deg": 5.0,
+  "gso_group": "gso_population",
+  "candidate_chunk_size": 8192,
+  "backend": "auto"
+}
+```
+
+The candidate population is the scenario's `selection.satellite_group`; `gso_group` names the comparison population in `scenario.satellite_groups`. Both groups are resolved against global TRJ particle indices. The reader gathers the sorted union of the primary body, candidate group and comparison group, then maps each population to the sparse batch's local particle axis. Unrelated trajectory columns are not read. The per-batch `VisibilityBatchResult.avoidance_keep_mask` is shaped `(frame, terrestrial_point, selected_candidate)`.
+
+The operator is also available independently of the analyzers for subsequent link-budget and interference stages:
+
+```python
+from satellitic.analysis import apply_ngso_gso_avoidance
+
+link_mask, diagnostics = apply_ngso_gso_avoidance(
+    link_eligibility, ngso_positions, gso_positions, observer_positions,
+    angle_deg=5.0, candidate_chunk_size=8192, backend="auto",
+)
+```
+
+All position arrays use shape `(frame, object, 3)` and must share one Cartesian frame and units. The returned link mask combines the caller's eligibility mask with the angular-exclusion mask. `diagnostics` reports the actual backend and population dimensions. The lower-level `angular_avoidance_keep_mask` returns the mask and diagnostics without combining it with a link mask. The implementation uses chunked maximum-dot-product reductions, JAX/XLA when an accelerator is available (or explicitly requested), and a NumPy float64 reference/fallback. No SciPy dependency or neighbour-list construction is involved.
+
+## Scenario-driven radio-link pipeline (0.2.8)
+
+The first connected satellite-to-ground radio pipeline is exposed as
+`RadioLinkAnalyzer`. It consumes the same `AnalysisScenario`, `StudyRecipe`,
+`TrajectorySource` and global particle indices as the visibility analyzers:
+
+```python
+from satellitic.analysis import AnalysisScenario, StudyRecipe, RadioLinkAnalyzer
+
+scenario = AnalysisScenario.from_json('examples/analysis_scenario_v2.json')
+study = StudyRecipe.from_json('examples/analysis_study.json')
+# Add one or more satellite_to_ground definitions to scenario.links.
+engine = RadioLinkAnalyzer(scenario, study, propagation_models={})
+print(engine.preflight_report())
+for batch in engine.iter_results():
+    print(batch.interference_dbw, batch.in_db)
+```
+
+A link entry has the following form:
+
+```json
+{
+  "id": "ngso_to_fs_rx",
+  "type": "satellite_to_ground",
+  "role": "interference",
+  "satellite_group": "ngso_candidates",
+  "transmitter_radio_system_id": "NGSO_TX_SYSTEM",
+  "receiver_radio_system_id": "FS_RX_SYSTEM",
+  "ground_point_ids": ["site_1"]
+}
+```
+
+When radio-system IDs are used, `radio_systems[id]` must declare the matching
+`role` and `station_id`; each selected satellite must list the transmitter
+system ID in its `satellites[id].radio_systems` array. Direct
+`transmitter_station_id` / `receiver_station_id` references are also accepted.
+Reusable antenna definitions can be referenced by `station.antenna.antenna_id`
+or by a string antenna reference.
+
+The transmitter station needs `transmitter.frequency_hz`,
+`transmitter.bandwidth_hz`, and either conducted `transmitter.power_dbw` or
+already-formed `transmitter.eirp_dbw`. The receiver station needs
+`receiver.frequency_hz` and `receiver.bandwidth_hz`; optional
+`receiver.noise_figure_db` is included in thermal noise. A conducted power
+input receives the TX antenna gain; an EIRP input does not receive TX gain a
+second time. Inline `station.antenna.pattern` definitions use the existing
+isotropic, constant or azimuth/elevation grid evaluator.
+
+The current coordinate conventions are explicit: ground receive directions
+are evaluated in local ENU, and satellite transmit patterns in a deterministic
+nadir/along-track frame (relative TRJ velocity defines along-track when
+available). This is not a substitute for a spacecraft attitude quaternion;
+attitude-driven antenna frames and boresight-relative pointing are subsequent
+work. Grid pattern coordinates are absolute in the stated local frame.
+
+The eligibility sequence is geometric visibility, service elevation,
+NGSO-GSO avoidance, then per-link spectral overlap. The avoidance GSO group is
+resolved independently; any candidate/GSO overlap is removed from the NGSO
+candidate set. `radio_eligible_mask` is the union of candidate/observer pairs
+that pass all these gates for at least one configured link. Visibility and
+service masks remain unmodified.
+
+Without masks, spectral overlap scales conducted TX power by the rectangular
+band-overlap fraction. If TX `emission_mask` and RX `filter_mask` are both
+provided, their integrated PSD overlap (watts) is used; providing only one is
+an error. Interfering links are summed in linear power before dB conversion.
+Links marked `role: "wanted"` are aggregated separately and used for I/S;
+interference links are used for I/N. Thermal noise is calculated in the
+receiver bandwidth.
+
+Propagation models are injected as callables:
+
+```python
+engine = RadioLinkAnalyzer(
+    scenario, study,
+    propagation_models={"p676_path": my_pyitu_path_adapter},
+)
+```
+
+The callable receives frequency (Hz), elevation (degrees), site latitude and
+longitude (degrees), and site height (metres), and must return attenuation in
+dB broadcastable to `(frame, selected_satellite)`. This is the intended bridge
+to `pyitu` P.676/P.618/P.840 adapters. The engine does not invent an
+atmospheric profile: the caller must supply a prepared `pyitu` field/path
+adapter. Missing requested models and invalid attenuation are hard errors,
+not zero-loss fallbacks.
+
+### Scope and limitations of this first connected pipeline
+
+- Supports trajectory-driven satellite-to-ground links. Ground-to-ground and
+  satellite-to-satellite link construction are not yet implemented.
+- Spherical body and uniform rotation retain the existing bootstrap geometry
+  assumptions; no ellipsoidal geodesy, terrain, refractivity bending or
+  precession/nutation/polar motion.
+- Satellite antenna orientation is nadir/along-track, not full spacecraft
+  attitude; pointing overrides are not yet transformed into antenna boresight
+  coordinates. Pattern grids are absolute in their local frame.
+- Propagation is a strict injected adapter. Atmospheric ray segmentation,
+  ERA5 field sampling and direct P.676/P.618 orchestration are not yet built
+  into this class.
+- Multiple distinct receiver stations at the same ground point are rejected
+  rather than silently aggregated into one victim. Use one receiver identity
+  per point in this pipeline slice.
+- Monte Carlo antenna/pointing distributions and short-/long-term protection
+  criteria are not yet sampled/evaluated by this pipeline. It reports per-frame
+  I/N and I/S arrays and aggregate descriptive statistics.

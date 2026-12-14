@@ -28,6 +28,7 @@ class TrajectoryBatch:
     velocities_m_s: np.ndarray | None  # resolved execution dtype
     masses_kg: np.ndarray | None      # resolved execution dtype
     frame_types: np.ndarray | None
+    particle_indices: np.ndarray  # global TRJ particle indices represented on axis 1
 
 
 class TrajectorySource:
@@ -221,6 +222,34 @@ class TrajectorySource:
         units = self.ledger.get('units', {})
         if units and units.get('position') != 'm':
             raise TrajectoryError("Ledger position unit must be 'm'")
+        # Validate topology indices once. Group resolution must never silently
+        # reinterpret a ledger-local/order index as a TRJ column index.
+        topology = self.ledger.get('interaction_ledger', {}).get('satellite_parent_links', [])
+        if topology is not None and not isinstance(topology, list):
+            raise TrajectoryError('interaction_ledger.satellite_parent_links must be an array')
+        for link in topology or []:
+            if not isinstance(link, dict) or 'parent_name' not in link:
+                raise TrajectoryError('Each satellite-parent link requires parent_name')
+            parent_name = str(link['parent_name'])
+            if parent_name not in self.particle_ids:
+                raise TrajectoryError(
+                    f"Ledger parent {parent_name!r} has no matching particle in the TRJ/sidecars"
+                )
+            if 'parent_index' in link and int(link['parent_index']) != self.particle_ids[parent_name]:
+                raise TrajectoryError(
+                    f"Ledger parent_index for {parent_name!r} does not match its TRJ particle index"
+                )
+            if 'parent_index' in link and not 0 <= int(link['parent_index']) < self.n_particles:
+                raise TrajectoryError(f'Invalid parent_index in satellite-parent link for {parent_name!r}')
+            children = link.get('satellite_indices', [])
+            if not isinstance(children, list):
+                raise TrajectoryError(f'satellite_indices for {parent_name!r} must be an array')
+            for child in children:
+                idx = int(child)
+                if not 0 <= idx < self.n_particles:
+                    raise TrajectoryError(
+                        f'Invalid satellite TRJ particle index {idx} in parent link {parent_name!r}'
+                    )
 
     def estimate_relative_position_quantization_m(self, absolute_positions) -> float:
         """Estimate subtraction resolution from the stored floating-point dtype."""
@@ -233,19 +262,48 @@ class TrajectorySource:
         # Conservative estimate for quantization of both absolute vectors.
         return 2.0 * np.sqrt(3.0) * abs(ulp)
 
-    def iter_batches(self, chunk_frames: int = 128) -> Iterator[TrajectoryBatch]:
+    def iter_batches(self, chunk_frames: int = 128, *, particle_indices=None) -> Iterator[TrajectoryBatch]:
+        """Yield frame batches, optionally reading only selected TRJ particle columns.
+
+        ``particle_indices`` always refers to global particle indices in the TRJ
+        header.  When supplied, the particle axis of each returned field follows
+        exactly that order and ``batch.particle_indices`` records the mapping.
+        This prevents callers from confusing local subset offsets with global
+        trajectory indices and avoids materialising unrelated particle columns.
+        """
         if isinstance(chunk_frames, bool) or not isinstance(chunk_frames, int) or chunk_frames < 1:
             raise ValueError('chunk_frames must be a positive integer')
+        if particle_indices is None:
+            indices = np.arange(self.n_particles, dtype=np.int64)
+        else:
+            raw = np.asarray(particle_indices)
+            if raw.ndim != 1 or raw.dtype.kind not in 'iu':
+                raise ValueError('particle_indices must be a one-dimensional integer array')
+            indices = raw.astype(np.int64, copy=False)
+            if indices.size == 0:
+                raise ValueError('particle_indices cannot be empty')
+            if np.any(indices < 0) or np.any(indices >= self.n_particles):
+                raise IndexError('particle_indices contains an index outside the TRJ particle axis')
+            if np.unique(indices).size != indices.size:
+                raise ValueError('particle_indices must not contain duplicates')
         for start in range(0, self.n_frames, chunk_frames):
             stop = min(start + chunk_frames, self.n_frames)
             sl = slice(start, stop)
+            # Slice frames first (a memmap view), then gather only requested
+            # columns. The returned dense batch is O(T * selected_particles),
+            # not O(T * all_particles).
+            positions = self.positions[sl][:, indices, :]
+            velocities = None if self.velocities is None else self.velocities[sl][:, indices, :]
+            masses = None if self.masses is None else self.masses[sl][:, indices]
+            frame_types = None if self.frame_types is None else self.frame_types[sl][:, indices]
             yield TrajectoryBatch(
                 start, stop,
                 np.arange(start, stop, dtype=np.float64) * self.dt_frame,
-                np.asarray(self.positions[sl], dtype=self.execution_dtype),
-                None if self.velocities is None else np.asarray(self.velocities[sl], dtype=self.execution_dtype),
-                None if self.masses is None else np.asarray(self.masses[sl], dtype=self.execution_dtype),
-                None if self.frame_types is None else self.frame_types[sl],
+                np.asarray(positions, dtype=self.execution_dtype),
+                None if velocities is None else np.asarray(velocities, dtype=self.execution_dtype),
+                None if masses is None else np.asarray(masses, dtype=self.execution_dtype),
+                None if frame_types is None else np.asarray(frame_types),
+                indices.copy(),
             )
 
     def particle_index(self, identifier: str) -> int:
@@ -273,11 +331,19 @@ class TrajectorySource:
     def primary_body_index(self, body_name: str) -> int:
         return self.particle_index(body_name)
 
+    def _particle_type_id(self, index: int):
+        """Return sidecar type_id, falling back to the TRJ header type table."""
+        value = self.particles[index].get('type_id')
+        if value is not None:
+            return int(value)
+        return int(self.particle_types[index])
+
     def resolve_satellite_group(self, group: dict) -> np.ndarray:
         """Resolve a declarative satellite-group selector against sidecars.
 
         Supported selectors: parent, ids, types, type_ids, include, exclude,
-        and ``where`` (exact equality against merged particle-record fields).
+        ``where`` (exact equality against merged particle-record fields), and
+        ``name_contains`` (case-insensitive literal substring or list of tags).
         Parent membership comes from the ledger interaction topology.
         """
         if not isinstance(group, dict):
@@ -292,6 +358,14 @@ class TrajectorySource:
             parent_links = [x for x in links if str(x.get('parent_name')) == str(parent)]
             if not parent_links:
                 raise TrajectoryError(f'No satellite-parent link for group parent {parent!r}')
+            parent_particle_index = self.particle_ids.get(str(parent))
+            if parent_particle_index is None:
+                raise TrajectoryError(
+                    f'Group parent {parent!r} has a ledger link but no matching TRJ particle identifier'
+                )
+            parent_indices = {int(link['parent_index']) for link in parent_links if 'parent_index' in link}
+            if parent_indices and parent_indices != {parent_particle_index}:
+                raise TrajectoryError(f'Ledger parent index mismatch for {parent!r}')
             candidates &= {int(i) for link in parent_links for i in link.get('satellite_indices', [])}
         ids = selection.get('ids')
         if ids is not None:
@@ -313,26 +387,53 @@ class TrajectorySource:
             if not isinstance(type_ids, list):
                 raise TrajectoryError('Satellite group selection.type_ids must be an array')
             wanted_ids = {int(x) for x in type_ids}
-            candidates &= {i for i, p in enumerate(self.particles)
-                           if p.get('type_id') is not None and int(p['type_id']) in wanted_ids}
+            candidates &= {i for i in range(self.n_particles)
+                           if self._particle_type_id(i) in wanted_ids}
         where = selection.get('where', {})
         if not isinstance(where, dict):
             raise TrajectoryError('Satellite group selection.where must be an object')
         for key, expected in where.items():
             candidates &= {i for i, p in enumerate(self.particles) if p.get(key) == expected}
-        for key in ('include', 'exclude'):
-            values = selection.get(key, [])
+        name_tags = selection.get('name_contains')
+        if name_tags is not None:
+            if isinstance(name_tags, str):
+                name_tags = [name_tags]
+            if (not isinstance(name_tags, list) or not name_tags
+                    or any(not isinstance(tag, str) or not tag.strip() for tag in name_tags)):
+                raise TrajectoryError(
+                    'Satellite group selection.name_contains must be a non-empty string or array of strings'
+                )
+            tags = tuple(tag.casefold() for tag in name_tags)
+            candidates &= {i for i, particle in enumerate(self.particles)
+                           if any(tag in str(particle.get('name', '')).casefold() for tag in tags)}
+        include = selection.get('include', [])
+        exclude = selection.get('exclude', [])
+        for key, values in (('include', include), ('exclude', exclude)):
             if not isinstance(values, list):
                 raise TrajectoryError(f'Satellite group selection.{key} must be an array')
-            indices = {self.particle_index(str(x)) for x in values}
-            if key == 'include':
-                candidates |= indices
-            else:
-                candidates -= indices
+        candidates |= {self.particle_index(str(x)) for x in include}
+        # Include is an additive convenience, not a way to bypass the group
+        # predicates. Re-apply all declarative constraints before exclusions.
+        if parent is not None:
+            candidates &= {int(i) for link in parent_links for i in link.get('satellite_indices', [])}
+        if ids is not None:
+            candidates &= {self.particle_index(str(x)) for x in ids}
+        if types is not None:
+            candidates &= {i for i, p in enumerate(self.particles)
+                           if str(p.get('type', '')).casefold() in wanted}
+        if type_ids is not None:
+            candidates &= {i for i in range(self.n_particles)
+                           if self._particle_type_id(i) in wanted_ids}
+        for key, expected in where.items():
+            candidates &= {i for i, p in enumerate(self.particles) if p.get(key) == expected}
+        if name_tags is not None:
+            candidates &= {i for i, particle in enumerate(self.particles)
+                           if any(tag in str(particle.get('name', '')).casefold() for tag in tags)}
+        candidates -= {self.particle_index(str(x)) for x in exclude}
         # A group must resolve to satellites, not the primary body or moons.
         candidates = {i for i in candidates
                       if str(self.particles[i].get('type', '')).casefold() == 'satellite'
-                      or int(self.particles[i].get('type_id', -1)) == 3}
+                      or self._particle_type_id(i) == 3}
         return np.asarray(sorted(candidates), dtype=np.int64)
 
     def sidecar_summary(self) -> dict:

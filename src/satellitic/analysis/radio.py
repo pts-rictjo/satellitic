@@ -9,12 +9,39 @@ from dataclasses import dataclass
 from typing import Callable, Any
 import numpy as np
 
+from .avoidance import (
+    AvoidanceError, AngularAvoidanceResult, angular_avoidance_keep_mask,
+    combine_eligibility_mask,
+)
+
 C0 = 299_792_458.0
 K_B = 1.380649e-23
 
 
 class RadioError(ValueError):
     """Invalid radio model, units, frame, or link geometry."""
+
+
+def apply_ngso_gso_avoidance(link_eligibility, candidate_positions,
+                             comparison_positions, observer_positions, angle_deg, *,
+                             candidate_chunk_size=8192, backend="auto"):
+    """Apply apparent NGSO-GSO angular exclusion to an existing link mask.
+
+    Position arrays use the common ``(frame, object, 3)`` Cartesian convention;
+    ``link_eligibility`` must broadcast to the resulting ``(frame, observer, candidate)``
+    avoidance mask. Returns ``(filtered_mask, diagnostics)``. This function is
+    intentionally independent of scenario parsing and trajectory indexing, so
+    radio-link engines can use the same operator as the visibility/baseline tools.
+    """
+    result = angular_avoidance_keep_mask(
+        candidate_positions, comparison_positions, observer_positions, angle_deg,
+        candidate_chunk_size=candidate_chunk_size, backend=backend,
+    )
+    try:
+        filtered = combine_eligibility_mask(link_eligibility, result.keep_mask)
+    except AvoidanceError as exc:
+        raise RadioError(str(exc)) from exc
+    return filtered, result
 
 
 def db_to_linear(db):
