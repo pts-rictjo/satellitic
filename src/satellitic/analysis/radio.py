@@ -89,8 +89,10 @@ def antenna_gain_dbi(pattern: dict[str, Any] | None, azimuth_deg, elevation_deg)
 def spectral_overlap_hz(tx: dict, rx: dict) -> float:
     """Integrate piecewise-constant TX PSD through the RX filter mask.
 
-    With masks, the return value is received spectral power in watts per
-    reference TX PSD unit (W/Hz); without masks it is overlap bandwidth in Hz.
+    With both masks, the return value is integrated received spectral power
+    in watts for the supplied TX PSD. Without either mask, it is rectangular
+    occupied-band overlap in Hz. Supplying only one mask is an error: silently
+    ignoring a configured emission or receive mask would be unsafe.
 
     TX `emission_mask` entries: {offset_hz, psd_dbw_per_hz}; RX
     `filter_mask` entries: {offset_hz, gain_db}. Offsets define bin centres;
@@ -101,7 +103,11 @@ def spectral_overlap_hz(tx: dict, rx: dict) -> float:
     bt = float(tx.get("bandwidth_hz", 0.0)); br = float(rx.get("bandwidth_hz", 0.0))
     if min(ft, fr) <= 0 or min(bt, br) < 0:
         raise RadioError("Frequencies must be positive and bandwidths non-negative")
-    if "emission_mask" not in tx or "filter_mask" not in rx:
+    has_tx_mask = "emission_mask" in tx
+    has_rx_mask = "filter_mask" in rx
+    if has_tx_mask != has_rx_mask:
+        raise RadioError("emission_mask and filter_mask must be supplied together")
+    if not has_tx_mask:
         return max(0.0, min(ft+bt/2, fr+br/2)-max(ft-bt/2, fr-br/2))
     tm, rm = tx["emission_mask"], rx["filter_mask"]
     total = 0.0

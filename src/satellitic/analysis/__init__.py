@@ -1,15 +1,10 @@
 """Scenario-driven analysis tools; no SGP4/TLE dependency in this package."""
 from .scenario import AnalysisScenario, StudyRecipe, ScenarioError
 from .trajectory import TrajectorySource, TrajectoryBatch, TrajectoryError
-from .visibility import VisibilityAnalyzer, VisibilityBatchResult
+from .visibility import (
+    VisibilityAnalyzer, VisibilityBatchResult, BaselineAnalyzer, BaselineBatchResult,
+)
 from .pointing import PointingSample, PointingError, resolve_pointing
-
-__all__ = [
-    'AnalysisScenario', 'StudyRecipe', 'ScenarioError',
-    'TrajectorySource', 'TrajectoryBatch', 'TrajectoryError',
-    'VisibilityAnalyzer', 'VisibilityBatchResult',
-    'PointingSample', 'PointingError', 'resolve_pointing',
-]
 from .radio import (
     RadioError, LinkGeometry, enu_basis, ecef_los_to_az_el,
     antenna_gain_dbi, spectral_overlap_hz, free_space_path_loss_db,
@@ -19,7 +14,11 @@ from .radio import (
     ground_link_geometry, satellite_ground_geometry, inertial_to_body_fixed,
 )
 
-__all__ += [
+__all__ = [
+    'AnalysisScenario', 'StudyRecipe', 'ScenarioError',
+    'TrajectorySource', 'TrajectoryBatch', 'TrajectoryError',
+    'VisibilityAnalyzer', 'VisibilityBatchResult', 'BaselineAnalyzer', 'BaselineBatchResult',
+    'PointingSample', 'PointingError', 'resolve_pointing',
     'RadioError', 'LinkGeometry', 'enu_basis', 'ecef_los_to_az_el',
     'antenna_gain_dbi', 'spectral_overlap_hz', 'free_space_path_loss_db',
     'received_power_dbw', 'pfd_dbw_m2', 'thermal_noise_dbw',

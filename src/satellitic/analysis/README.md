@@ -102,6 +102,86 @@ yet; it is retained for the subsequent antenna-gain stage.
   extension.
 - No antenna, PFD, EPFD, propagation or interference calculation yet.
 
+
+## Generalized scenario input (schema version 2)
+
+Scenario schema version 2 is accepted alongside version 1. Version 1 remains
+supported without migration. Version 2 introduces explicit configuration
+sections while preserving the existing trajectory-driven visibility API:
+
+- `terrestrial_points` is the preferred name for `ground_points` (the latter
+  remains a compatibility alias). Each point still references station IDs.
+- `stations` contains radio-station definitions; `radio_systems` and
+  `antennas` provide reusable configuration namespaces.
+- `satellites` contains optional per-satellite physical/radio configuration.
+- `satellite_groups` defines named population selectors. A group can select by
+  ledger parent, particle IDs, particle `type`/`type_id`, exact particle-record
+  fields (`where`), and explicit `include`/`exclude` lists. Group membership is
+  resolved against the trajectory particle indices, using ledger topology and
+  merged metadata/ledger particle records. Only records classified as
+  satellites (`type == Satellite` or `type_id == 3`) are retained.
+- `selection.satellite_group` selects a group for the existing visibility
+  analyzer. `selection.satellite_ids`, when also present, further restricts
+  that group.
+- `propagation`, `clutter`, `monte_carlo`, `protection_criteria`, `links` and
+  `study` are explicit, validated configuration containers. They are retained
+  in the typed scenario for subsequent calculation-operator implementation;
+  they do not yet execute propagation, clutter, randomized variables, radio
+  link budgets, I/N, I/S or ACM capacity calculations.
+
+The metadata and ledger are merged by particle index. Ledger values take
+precedence where both files provide the same field; metadata fills missing
+fields. Names and IDs are both indexed as identifiers. The ledger remains the
+authoritative source for `satellite_parent_links`.
+
+A minimal v2 example is provided at `examples/analysis_scenario_v2.json`.
+
+## Geometry-only baseline: NCO and NVIS
+
+A baseline count is available whenever the scenario has at least one
+terrestrial point and a resolvable satellite population. It does not require
+station definitions, radio frequencies, antenna patterns, propagation,
+clutter or protection criteria:
+
+```python
+from satellitic.analysis import AnalysisScenario, BaselineAnalyzer
+
+scenario = AnalysisScenario.from_json("examples/analysis_scenario_v2.json")
+result = BaselineAnalyzer(scenario).run()
+```
+
+Optional scenario configuration:
+
+```json
+"baseline": {
+  "minimum_elevation_deg": 10.0,
+  "visibility_elevation_deg": 0.0
+}
+```
+
+`minimum_elevation_deg` determines geometric service eligibility: a satellite
+at or above this elevation can be transmitted to/from the terrestrial point.
+The resulting count is `NCO` (the maximum geometrically eligible satellite
+population per point and frame; it is not frequency-filtered co-channel NCO).
+`visibility_elevation_deg` determines `NVIS`, the number of satellites visible
+from the point. If omitted, it defaults to `minimum_elevation_deg`, as requested.
+Set it to 0 degrees for horizon-based visibility while retaining a higher
+service elevation threshold. Both default to 0 degrees when the `baseline`
+section is omitted.
+
+The result reports per-terrestrial-point mean, maximum and exact discrete
+inverted-CDF percentiles p01, p05, p10, p25, p50, p75, p90, p95 and p99 over
+trajectory frames. Histograms are accumulated incrementally, so the complete
+frame-by-point-by-satellite elevation tensor is never retained. The selected
+satellite population follows the scenario's ledger-backed parent/ID selection
+or `selection.satellite_group`. TRJ storage precision and the relative-position
+quantization guard are reported and enforced as in the other geometry analysis.
+
+This baseline is intentionally separate from radio-aware co-frequency and
+interference calculations. It provides the geometric population/coverage
+reference against which those later analyses can be compared.
+
+
 ## Radio calculation foundation
 
 `analysis.radio` provides frame-explicit local ENU transformations, tabulated

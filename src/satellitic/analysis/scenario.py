@@ -1,6 +1,6 @@
-"""Typed JSON input models for scenarios and study recipes (bootstrap v2)."""
+"""Typed, versioned JSON input models for trajectory-driven analysis scenarios."""
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 import json, math
@@ -54,12 +54,24 @@ class AnalysisScenario:
     satellite_station_assignments: dict[str, tuple[str, ...]]
     satellite_allowed_ground_points: dict[str, tuple[str, ...]]
     pointing_overrides: tuple[dict[str, Any], ...]
+    satellite_groups: dict[str, dict[str, Any]] = field(default_factory=dict)
+    selected_satellite_group: str | None = None
+    terrestrial_points: tuple[dict[str, Any], ...] = ()
+    radio_systems: dict[str, dict[str, Any]] = field(default_factory=dict)
+    antennas: dict[str, dict[str, Any]] = field(default_factory=dict)
+    propagation: dict[str, Any] = field(default_factory=dict)
+    clutter: dict[str, Any] = field(default_factory=dict)
+    monte_carlo: dict[str, Any] = field(default_factory=dict)
+    protection_criteria: tuple[dict[str, Any], ...] = ()
+    links: tuple[dict[str, Any], ...] = ()
+    study_config: dict[str, Any] = field(default_factory=dict)
+    satellite_configs: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
     def from_json(cls, source, *, planet_definition=None):
         raw, source_path = _read_json(source)
-        if raw.get('schema') != 'satellitic.scenario' or raw.get('schema_version') != 1:
-            raise ScenarioError("Expected schema='satellitic.scenario', schema_version=1")
+        if raw.get('schema') != 'satellitic.scenario' or raw.get('schema_version') not in (1, 2):
+            raise ScenarioError("Expected schema='satellitic.scenario', schema_version=1 or 2")
         base = source_path.parent if source_path else Path.cwd()
         sim, env, selection = raw.get('simulation', {}), raw.get('environment', {}), raw.get('selection', {})
         if not sim.get('trajectory'): raise ScenarioError('simulation.trajectory is required')
@@ -98,17 +110,43 @@ class AnalysisScenario:
             _number(ori.get('angular_rate_rad_s'), 'body_orientation.angular_rate_rad_s'),
             _number(ori.get('prime_meridian_angle_rad', 0.0), 'body_orientation.prime_meridian_angle_rad'))
         sat_ids = tuple(str(x) for x in selection.get('satellite_ids', []))
+        selected_group = selection.get('satellite_group')
+        if selected_group is not None:
+            selected_group = str(selected_group)
+        groups_raw = raw.get('satellite_groups', {})
+        if isinstance(groups_raw, list):
+            groups = {str(g.get('id', '')).strip(): dict(g) for g in groups_raw
+                      if isinstance(g, dict)}
+            if len(groups) != len(groups_raw) or '' in groups:
+                raise ScenarioError('satellite_groups entries require unique non-empty id values')
+        elif isinstance(groups_raw, dict):
+            groups = {str(k): dict(v) for k, v in groups_raw.items()
+                      if isinstance(v, dict)}
+            if len(groups) != len(groups_raw):
+                raise ScenarioError('satellite_groups must contain object definitions')
+        else:
+            raise ScenarioError('satellite_groups must be an object or array')
+        if selected_group is not None and selected_group not in groups:
+            raise ScenarioError(f'selection.satellite_group references unknown group {selected_group!r}')
+        for gid, group in groups.items():
+            if not gid:
+                raise ScenarioError('satellite group IDs cannot be empty')
+            if not isinstance(group.get('selection', {}), dict):
+                raise ScenarioError(f'satellite_groups.{gid}.selection must be an object')
+        terrestrial_raw = raw.get('terrestrial_points', raw.get('ground_points', []))
+        if not isinstance(terrestrial_raw, list):
+            raise ScenarioError('terrestrial_points must be an array')
         if len(set(sat_ids)) != len(sat_ids): raise ScenarioError('Duplicate satellite_ids')
         stations = raw.get('stations', {})
         if not isinstance(stations, dict): raise ScenarioError('stations must be an object keyed by ID')
         points, seen = [], set()
-        for i, p in enumerate(raw.get('ground_points', [])):
+        for i, p in enumerate(terrestrial_raw):
             pid = str(p.get('id', '')).strip()
             if not pid or pid in seen: raise ScenarioError(f'ground_points[{i}] has empty/duplicate id')
             seen.add(pid)
-            lon = _number(p.get('longitude_deg'), f'ground_points[{i}].longitude_deg')
-            lat = _number(p.get('latitude_deg'), f'ground_points[{i}].latitude_deg')
-            h = _number(p.get('height_m', 0.0), f'ground_points[{i}].height_m')
+            lon = _number(p.get('longitude_deg'), f'terrestrial_points[{i}].longitude_deg')
+            lat = _number(p.get('latitude_deg'), f'terrestrial_points[{i}].latitude_deg')
+            h = _number(p.get('height_m', 0.0), f'terrestrial_points[{i}].height_m')
             if not -180 <= lon <= 180 or not -90 <= lat <= 90: raise ScenarioError(f'{pid}: invalid lon/lat')
             if radius + h <= 0: raise ScenarioError(f'{pid}: radius + height must be positive')
             rx = tuple(str(x) for x in p.get('receiver_station_ids', p.get('stations', [])))
@@ -136,10 +174,39 @@ class AnalysisScenario:
         for sat, ids in allowed.items():
             unknown = set(ids) - point_ids
             if unknown: raise ScenarioError(f'{sat}: unknown allowed ground points {sorted(unknown)}')
+        def _object_section(key):
+            value = raw.get(key, {})
+            if not isinstance(value, dict):
+                raise ScenarioError(f'{key} must be an object')
+            return value
+
+        radio_systems = _object_section('radio_systems')
+        satellite_configs = _object_section('satellites')
+        for sat_id, sat_config in satellite_configs.items():
+            if not isinstance(sat_config, dict):
+                raise ScenarioError(f'satellites.{sat_id} must be an object')
+            if 'physical_properties' in sat_config and not isinstance(sat_config['physical_properties'], dict):
+                raise ScenarioError(f'satellites.{sat_id}.physical_properties must be an object')
+            if 'radio_systems' in sat_config and not isinstance(sat_config['radio_systems'], list):
+                raise ScenarioError(f'satellites.{sat_id}.radio_systems must be an array')
+        antennas = _object_section('antennas')
+        propagation = _object_section('propagation')
+        clutter = _object_section('clutter')
+        monte_carlo = _object_section('monte_carlo')
+        study_config = _object_section('study')
+        protection = raw.get('protection_criteria', [])
+        links = raw.get('links', [])
+        if not isinstance(protection, list) or not all(isinstance(x, dict) for x in protection):
+            raise ScenarioError('protection_criteria must be an array of objects')
+        if not isinstance(links, list) or not all(isinstance(x, dict) for x in links):
+            raise ScenarioError('links must be an array of objects')
         return cls(raw, source_path, str((raw.get('scenario') or {}).get('name', 'unnamed')),
                    trajectory, metadata, ledger, body, radius, orientation,
                    str(selection.get('satellite_parent', body)), sat_ids,
-                   tuple(points), stations, assignments, allowed, pointing_overrides)
+                   tuple(points), stations, assignments, allowed, pointing_overrides,
+                   groups, selected_group, tuple(dict(x) for x in terrestrial_raw),
+                   radio_systems, antennas, propagation, clutter, monte_carlo,
+                   tuple(protection), tuple(links), study_config, satellite_configs)
 
     def effective_pointing(self, station_id: str, study=None):
         """Resolve base pointing, then scenario override, then study override."""

@@ -181,22 +181,37 @@ class TrajectorySource:
         )
 
     def _load_particle_index(self):
-        particles = self.ledger.get('particles') or self.metadata.get('particles') or []
-        self.particles = particles
-        self.particle_ids = {}
-        if particles:
-            if len(particles) != self.n_particles:
-                raise TrajectoryError('Sidecar particle list length does not match trajectory')
-            for p in particles:
-                idx = int(p['index'])
+        """Merge ledger and metadata particle records by trajectory index.
+
+        The ledger is authoritative for topology and physical properties; the
+        metadata sidecar can contribute identifiers or simulator annotations
+        absent from the ledger.  Trajectory indices remain the canonical key.
+        """
+        ledger_particles = self.ledger.get('particles') or []
+        metadata_particles = self.metadata.get('particles') or []
+        merged = {}
+        for label, records in (('metadata', metadata_particles), ('ledger', ledger_particles)):
+            if records and len(records) != self.n_particles:
+                raise TrajectoryError(f'{label} particle list length does not match trajectory')
+            for record in records:
+                if not isinstance(record, dict) or 'index' not in record:
+                    raise TrajectoryError(f'{label} particle records require an index')
+                idx = int(record['index'])
                 if not 0 <= idx < self.n_particles:
-                    raise TrajectoryError(f'Invalid particle index {idx}')
-                name = p.get('name', p.get('id'))
-                if name is not None:
-                    key = str(name)
-                    if key in self.particle_ids:
-                        raise TrajectoryError(f'Duplicate particle identifier {key!r}')
-                    self.particle_ids[key] = idx
+                    raise TrajectoryError(f'Invalid {label} particle index {idx}')
+                merged.setdefault(idx, {}).update(record)
+        self.particles = [merged.get(i, {'index': i}) for i in range(self.n_particles)]
+        self.particle_ids = {}
+        for p in self.particles:
+            idx = int(p['index'])
+            for value in (p.get('name'), p.get('id')):
+                if value is None:
+                    continue
+                key = str(value)
+                prior = self.particle_ids.get(key)
+                if prior is not None and prior != idx:
+                    raise TrajectoryError(f'Duplicate particle identifier {key!r}')
+                self.particle_ids[key] = idx
 
     def _validate_sidecars(self):
         for label, obj in (('metadata', self.metadata), ('ledger', self.ledger)):
@@ -257,3 +272,85 @@ class TrajectorySource:
 
     def primary_body_index(self, body_name: str) -> int:
         return self.particle_index(body_name)
+
+    def resolve_satellite_group(self, group: dict) -> np.ndarray:
+        """Resolve a declarative satellite-group selector against sidecars.
+
+        Supported selectors: parent, ids, types, type_ids, include, exclude,
+        and ``where`` (exact equality against merged particle-record fields).
+        Parent membership comes from the ledger interaction topology.
+        """
+        if not isinstance(group, dict):
+            raise TrajectoryError('Satellite group must be an object')
+        selection = group.get('selection', group)
+        if not isinstance(selection, dict):
+            raise TrajectoryError('Satellite group selection must be an object')
+        candidates = set(range(self.n_particles))
+        parent = selection.get('parent')
+        if parent is not None:
+            links = self.ledger.get('interaction_ledger', {}).get('satellite_parent_links', [])
+            parent_links = [x for x in links if str(x.get('parent_name')) == str(parent)]
+            if not parent_links:
+                raise TrajectoryError(f'No satellite-parent link for group parent {parent!r}')
+            candidates &= {int(i) for link in parent_links for i in link.get('satellite_indices', [])}
+        ids = selection.get('ids')
+        if ids is not None:
+            if not isinstance(ids, list):
+                raise TrajectoryError('Satellite group selection.ids must be an array')
+            try:
+                candidates &= {self.particle_index(str(x)) for x in ids}
+            except TrajectoryError:
+                raise
+        types = selection.get('types')
+        if types is not None:
+            if not isinstance(types, list):
+                raise TrajectoryError('Satellite group selection.types must be an array')
+            wanted = {str(x).casefold() for x in types}
+            candidates &= {i for i, p in enumerate(self.particles)
+                           if str(p.get('type', '')).casefold() in wanted}
+        type_ids = selection.get('type_ids')
+        if type_ids is not None:
+            if not isinstance(type_ids, list):
+                raise TrajectoryError('Satellite group selection.type_ids must be an array')
+            wanted_ids = {int(x) for x in type_ids}
+            candidates &= {i for i, p in enumerate(self.particles)
+                           if p.get('type_id') is not None and int(p['type_id']) in wanted_ids}
+        where = selection.get('where', {})
+        if not isinstance(where, dict):
+            raise TrajectoryError('Satellite group selection.where must be an object')
+        for key, expected in where.items():
+            candidates &= {i for i, p in enumerate(self.particles) if p.get(key) == expected}
+        for key in ('include', 'exclude'):
+            values = selection.get(key, [])
+            if not isinstance(values, list):
+                raise TrajectoryError(f'Satellite group selection.{key} must be an array')
+            indices = {self.particle_index(str(x)) for x in values}
+            if key == 'include':
+                candidates |= indices
+            else:
+                candidates -= indices
+        # A group must resolve to satellites, not the primary body or moons.
+        candidates = {i for i in candidates
+                      if str(self.particles[i].get('type', '')).casefold() == 'satellite'
+                      or int(self.particles[i].get('type_id', -1)) == 3}
+        return np.asarray(sorted(candidates), dtype=np.int64)
+
+    def sidecar_summary(self) -> dict:
+        """Small deterministic inventory useful for preflight validation."""
+        type_counts = {}
+        for particle in self.particles:
+            kind = str(particle.get('type', 'unknown'))
+            type_counts[kind] = type_counts.get(kind, 0) + 1
+        links = self.ledger.get('interaction_ledger', {}).get('satellite_parent_links', [])
+        return {
+            'trajectory': str(self.path),
+            'format_version': self.version,
+            'particle_count': self.n_particles,
+            'frame_count': self.n_frames,
+            'frame_interval_s': self.dt_frame,
+            'storage_precision': self.position_dtype.name,
+            'metadata_loaded': bool(self.metadata),
+            'ledger_loaded': bool(self.ledger),
+            'particle_type_counts': type_counts,
+            'satellite_parents': [str(x.get('parent_name')) for x in links],
+        }
