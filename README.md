@@ -20,7 +20,7 @@ pip install satellitic
 pip install "satellitic[external]"
 ```
 
-## Example
+## Example: Externally interfaced implementations
 In order to create a similar image as this:
 ![text](https://raw.githubusercontent.com/pts-rictjo/satellitic/674bec3d24d930ecb37ec6bdce9e4cd7c238a03e/examples/cofreq_heatmap.png)
 
@@ -57,13 +57,7 @@ import pandas as pd
 tdf = pd.concat( ( pd.read_csv(out['total_csv']),	pd.read_csv(out['pref_csv']), pd.read_csv(out['cofreq_csv']),	pd.read_csv(out['nvis_csv'])) )
 print ( tdf .describe() )
 ```
-
-# Forcing qt5 in VisPy
-```
->>> from vispy import app
-... print(app.use_app('pyqt5', True))  # force PyQt5
-```
-# To view an orbital simulation
+### To view an orbital simulation
 Note that the streaming 3D vispy visualisation cannot handle huge amounts of satellites. Test with a small tle file and then offload to the trajectory file
 ```
 >>> from satellitic.external.simulation import newtonian_simulator
@@ -86,8 +80,7 @@ To write a trajectory file you can specify
     bAnimated = True , bWriteTrajectory = True,
     trajectory_filename = "trajectory.trj", bVerbose = False )
 ```
-
-# Creating a TLE file from default system definitions
+### Creating a TLE file from default system definitions
 In order to create TLE definitions for systems, any viable dictionary can be supplied to the below defined function. The dictionaries of the systems as defined in the [ITU defintions](https://www.itu.int/md/R23-WP5C-C-0142/en) are already included as defaults:
 ```
 from satellitic.external.constellation import create_tle_from_system_selection
@@ -95,7 +88,7 @@ if __name__=='__main__':
     selection		= ['A','B','D']
     tle_df = create_tle_from_system_selection( selection , output_file = "constellation_systems-" + '-'.join(selection) + ".tle" )
 ```
-## creating TLE:s from a SRS database
+### creating TLE:s from a SRS database
 ```
     from satellitic.external.constellation import SRSDatabase, get_active_constellations, build_unique_satellite_rows, generate_tle_file_from_srs_df
 
@@ -118,22 +111,8 @@ if __name__=='__main__':
     generate_tle_file_from_srs_df( df , filename="srs3048.tle" )
 ```
 
-# Running a non-visual GPU chunked simulation
-```
-from satellitic.simulator import jax_chunked_simulator
-jax_chunked_simulator( \
-    run_parameters = { 'dt':5e0,
-            'Nframes': 200 ,
-            'steps_per_frame':100 ,
-            'write positions'  : True  ,
-            'write velocities' : False ,
-            'write masses'     : False } ,
-    satellite_topology  = {'Earth':'data/local_small_tle.txt'} ,
-    bWriteTrajectory = True, trajectory_filename = None ,
-    bVerbose = True )
-```
-
-# Another current run example
+# A current run example
+This section will deal with the current usage of the library
 ```
 from satellitic import load_solar_system
 from satellitic.main_simulator import main_simulator
@@ -216,7 +195,9 @@ else:
         )
 ```
 
-# DEVELOPMENT SECTION : RESTRUCTURING OF THE SIMULATOR AND ANALYSIS SOCKETS
+# DEVELOPMENT SECTION : NOTES ON STANDARD ENTRY POINTS AND ANALYSIS SOCKETS
+
+Needs expanding
 
 ## Main simulator entry point
 
@@ -232,100 +213,12 @@ See [`doc/main\_simulator.md`](doc/main_simulator.md) for examples and validatio
 rules. The builder stops before JAX propagation; `main\_simulator` consumes its
 resolved `Starsystem` and continues to use the existing integration routines.
 
-## The public/local version testing:
-
-```
-$ nix-shell satellitic.nix 
-```
-
-in python basics:
-
-```
->>> from satellitic import simulation as satsim
-ImportSuccess: HAS JAX IN ENVIRONMENT
-```
-
-the test simulation:
-
-```
-
-if __name__=='__main__':
-    import numpy as np
-    from satellitic.constants import systems_5Cs142dE
-    selection		= ['A','B','D']
-    systems = { s_:systems_5Cs142dE[s_] for s_ in selection }
-    print ( systems )
-    
-    from satellitic.simulator import jax_chunked_simulator
-    from satellitic_local.simulator import jax_chunked_simulator as jax_chunked_simulator_local
-    results_P = jax_chunked_simulator( run_parameters = { 'dt':5e-1,
-        'Nframes': 20 ,
-        'steps_per_frame':100 ,
-        'write positions'  : True  ,
-        'write velocities' : False ,
-        'write masses'     : False } ,
-        satellite_topology  = { 'Earth':systems } ,
-        bWriteTrajectory = True, trajectory_filename = None ,
-        bVerbose = True )
-
-    results_L = jax_chunked_simulator( run_parameters = { 'dt':5e-1,
-        'Nframes': 20 ,
-        'steps_per_frame':100 ,
-        'write positions'  : True  ,
-        'write velocities' : False ,
-        'write masses'     : False } ,
-        satellite_topology  = { 'Earth':systems } ,
-        bWriteTrajectory = True, trajectory_filename = None ,
-        bVerbose = True )
-        
-    np.sum( results_P.r-results_L.r )
-    np.sum( results_P.v-results_L.v )
-    
-    from satellitic_local.constants import (
-      solarsystem,
-      constants_solar_system,
-      systems_5Cs142dE
-    )
-    from satellitic_local.main_simulator import main_simulator
-    
-    selection = ['A', 'B', 'D']
-    systems = {
-      s_: systems_5Cs142dE[s_]
-      for s_ in selection
-    }
-    
-    results_M = main_simulator( run_parameters={
-        'dt': 0.5,
-        'Nframes': 20,
-        'steps_per_frame': 100,
-        'mass_epsilon': 1e-12,
-        'mass_rule': 'max',
-        'write positions': True,
-        'write velocities': True,
-        'write masses': False,
-        'close range interactions': False,
-        'restitution': 1.0
-      },
-      # Explicitly retain the original definitions
-      system_topology=solarsystem,
-      system_constants=constants_solar_system,
-      satellite_topology={'Earth': systems},
-      bWriteTrajectory=True,
-      trajectory_filename=None,
-      bVerbose=True
-    )
-
-    np.sum( results_P.r-results_M.r )
-    np.sum( results_P.v-results_M.v )
-
-```
-
 ## JPL/Horizons Solar System initial conditions
 
 A reproducible major-body point-mass topology can be initialized from
 JPL Horizons at a TDB epoch (J2000.0 by default). The state vectors are
 geometric, SSB-relative ICRF vectors. Use `coordinate_frame="ssb_icrf"`
-to preserve them without a centre-of-mass velocity correction. See
+to preserve them without a centre-of-mass velocity correction.
 
 ### Important provenance note
 
