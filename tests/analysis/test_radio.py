@@ -77,3 +77,13 @@ def test_inertial_body_fixed_rotation_inverse_convention():
                                  angular_rate_rad_s=np.pi/2,
                                  prime_meridian_angle_rad=np.pi/2)
     assert got[0] == pytest.approx([1., 0., 0.])
+
+
+def test_partial_spectral_mask_configuration_is_rejected():
+    with pytest.raises(RadioError, match='must be supplied together'):
+        spectral_overlap_hz(
+            {'frequency_hz': 10e9, 'bandwidth_hz': 20e6,
+             'emission_mask': [{'offset_hz': 0, 'bin_width_hz': 10e6,
+                                'psd_dbw_per_hz': -100}]},
+            {'frequency_hz': 10e9, 'bandwidth_hz': 20e6},
+        )

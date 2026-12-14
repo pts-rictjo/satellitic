@@ -163,3 +163,117 @@ def test_study_rejects_unknown_execution_precision():
     }
     with pytest.raises(ValueError, match='execution.precision'):
         StudyRecipe.from_json(study)
+
+
+def test_schema_v2_satellite_group_resolves_from_ledger_and_metadata(tmp_path):
+    _, scenario_data, study_data = _write_fixture(tmp_path)
+    scenario_data['schema_version'] = 2
+    scenario_data['terrestrial_points'] = scenario_data.pop('ground_points')
+    scenario_data['satellite_groups'] = {
+        'earth_satellites': {
+            'description': 'All satellites orbiting Earth',
+            'selection': {'parent': 'Earth', 'types': ['Satellite']}
+        }
+    }
+    scenario_data['selection'] = {'satellite_group': 'earth_satellites'}
+    scenario_data['simulation']['trajectory'] = str(tmp_path / 'mini.trj')
+    scenario = AnalysisScenario.from_json(scenario_data)
+    study = StudyRecipe.from_json(study_data)
+    analyzer = VisibilityAnalyzer(scenario, study)
+    np.testing.assert_array_equal(analyzer.satellite_indices, [1])
+    assert analyzer.satellite_names == ['SAT-1']
+    result = analyzer.run()
+    assert result['frames'] == 1
+
+
+def test_satellite_group_supports_ids_include_exclude_and_where(tmp_path):
+    path, _, _ = _write_fixture(tmp_path)
+    source = TrajectorySource(path)
+    indices = source.resolve_satellite_group({
+        'selection': {'parent': 'Earth', 'include': ['SAT-1'], 'exclude': [],
+                      'where': {'type': 'Satellite'}}
+    })
+    np.testing.assert_array_equal(indices, [1])
+    summary = source.sidecar_summary()
+    assert summary['storage_precision'] == 'float32'
+    assert summary['satellite_parents'] == ['Earth']
+
+
+def test_schema_v2_accepts_reserved_radio_and_protection_sections(tmp_path):
+    _, scenario_data, _ = _write_fixture(tmp_path)
+    scenario_data['schema_version'] = 2
+    scenario_data['terrestrial_points'] = scenario_data.pop('ground_points')
+    scenario_data['radio_systems'] = {'test_tx': {'role': 'transmitter'}}
+    scenario_data['antennas'] = {'omni': {'pattern': 'isotropic'}}
+    scenario_data['propagation'] = {'models': {'gaseous': {'model': 'itu.p676'}}}
+    scenario_data['clutter'] = {'model': 'none'}
+    scenario_data['monte_carlo'] = {'variables': []}
+    scenario_data['protection_criteria'] = [
+        {'id': 'is', 'type': 'interference_to_signal', 'time_percentage': 0.1},
+        {'id': 'capacity', 'type': 'capacity_degradation', 'time_percentage': 1.0},
+    ]
+    scenario_data['links'] = [{'id': 'wanted_1'}]
+    scenario = AnalysisScenario.from_json(scenario_data)
+    assert scenario.propagation['models']['gaseous']['model'] == 'itu.p676'
+    assert [x['type'] for x in scenario.protection_criteria] == [
+        'interference_to_signal', 'capacity_degradation'
+    ]
+
+
+def test_preflight_report_exposes_resolved_group_and_sidecar_inventory(tmp_path):
+    _, scenario_data, study_data = _write_fixture(tmp_path)
+    scenario_data['satellite_groups'] = {
+        'population': {'selection': {'parent': 'Earth', 'ids': ['SAT-1']}}
+    }
+    scenario_data['selection'] = {'satellite_group': 'population'}
+    scenario_data['simulation']['trajectory'] = str(tmp_path / 'mini.trj')
+    analyzer = VisibilityAnalyzer(AnalysisScenario.from_json(scenario_data),
+                                 StudyRecipe.from_json(study_data))
+    report = analyzer.preflight_report()
+    assert report['satellite_group'] == 'population'
+    assert report['selected_satellite_ids'] == ['SAT-1']
+    assert report['trajectory']['metadata_loaded'] is True
+    assert report['trajectory']['ledger_loaded'] is True
+
+
+def test_geometry_baseline_runs_without_any_radio_configuration(tmp_path):
+    from satellitic.analysis import BaselineAnalyzer
+    _, scenario_data, _ = _write_fixture(tmp_path, dtype=np.float64)
+    scenario_data['simulation']['trajectory'] = str(tmp_path / 'mini.trj')
+    scenario_data['stations'] = {}
+    scenario_data.pop('satellite_station_assignments', None)
+    scenario_data['ground_points'] = [
+        {'id': 'G0', 'longitude_deg': 0, 'latitude_deg': 0},
+        {'id': 'G90', 'longitude_deg': 90, 'latitude_deg': 0},
+    ]
+    scenario_data['baseline'] = {
+        'minimum_elevation_deg': 10,
+        'visibility_elevation_deg': 0,
+    }
+    scenario = AnalysisScenario.from_json(scenario_data)
+    result = BaselineAnalyzer(scenario, chunk_frames=1).run()
+    assert result['analysis'] == 'geometric_baseline'
+    assert result['satellite_count'] == 1
+    assert result['statistics']['nco'][0]['mean'] == 1.0
+    assert result['statistics']['nvis'][0]['mean'] == 1.0
+    assert result['statistics']['nco'][1]['mean'] == 0.0
+    assert result['statistics']['nvis'][1]['mean'] == 0.0
+    assert result['statistics']['nco'][0]['percentiles']['p50'] == 1
+    assert result['statistics']['nvis'][0]['maximum'] == 1
+
+
+def test_geometry_baseline_visibility_threshold_defaults_to_service_threshold(tmp_path):
+    from satellitic.analysis import BaselineAnalyzer
+    _, scenario_data, _ = _write_fixture(tmp_path, dtype=np.float64)
+    scenario_data['simulation']['trajectory'] = str(tmp_path / 'mini.trj')
+    scenario_data['stations'] = {}
+    scenario_data.pop('satellite_station_assignments', None)
+    scenario_data['ground_points'] = [
+        {'id': 'G0', 'longitude_deg': 0, 'latitude_deg': 0},
+    ]
+    scenario_data['baseline'] = {'minimum_elevation_deg': 89.0}
+    result = BaselineAnalyzer(AnalysisScenario.from_json(scenario_data)).run()
+    assert result['elevation_thresholds_deg']['visibility_elevation'] == 89.0
+    # The fixture satellite is directly overhead (90 degrees elevation).
+    assert result['statistics']['nco'][0]['mean'] == 1.0
+    assert result['statistics']['nvis'][0]['mean'] == 1.0
