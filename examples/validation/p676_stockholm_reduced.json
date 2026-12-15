@@ -1,0 +1,15 @@
+{
+  "name": "p676-stockholm-annex3-reduced",
+  "reference_radius_m": 6371000.0,
+  "atmosphere_top_km": null,
+  "endpoint_distance_km": 10000.0,
+  "azimuths_deg": [0, 90, 180, 270],
+  "elevations_deg": [10, 30, 90],
+  "frequencies_ghz": [10, 22.235, 60],
+  "segment_counts": [16, 32, 64, 128, 256, 512],
+  "absolute_tolerance_db": 0.01,
+  "relative_tolerance": 0.001,
+  "stations": [
+    {"id": "stockholm", "latitude_deg": 59.33, "longitude_deg": 18.07, "height_m": 0}
+  ]
+}
