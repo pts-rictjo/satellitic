@@ -206,3 +206,8 @@ parameters are sourced from JPL's DE440 GM table. Use a local DE440 SPK reader
 if strict kernel-pinned reproducibility is required.
 [`docs/solar_system_ephemeris.md`](docs/solar_system_ephemeris.md) and
 [`examples/solar_system_j2000.py`](examples/solar_system_j2000.py).
+
+## P.676-13 clear-sky validation campaign
+
+A reproducible, scenario-driven validation harness is available outside the operational study runner. It checks spherical atmospheric ray geometry, segment-count convergence, homogeneous-field azimuth invariance, and (optionally) matched P.835-7 / ITU-Rpy reference cases. See [`docs/P676_VALIDATION_CAMPAIGN.md`](docs/P676_VALIDATION_CAMPAIGN.md) and the runnable example in `examples/validation/`. The campaign consumes the separate `pyitu` package and P.835-7 Annex 3 atmosphere maps when running the spatial ERA5 matrix.
+
