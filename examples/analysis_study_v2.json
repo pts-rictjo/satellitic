@@ -1,0 +1,58 @@
+{
+  "schema": "satellitic.study",
+  "schema_version": 2,
+  "study": {
+    "id": "ngso_to_fs_example",
+    "name": "NGSO to FS interference example"
+  },
+  "visibility": {
+    "service_elevation_min_deg": 10.0,
+    "victim_visibility_min_deg": 0.0
+  },
+  "propagation": {
+    "profiles": {
+      "gaseous_path": {
+        "model": "itu-r-p.676-13-annex-1",
+        "edition": "13",
+        "mode": "deterministic",
+        "backend": "numpy",
+        "adapter": "p676_spatial",
+        "environmental_data": {
+          "source": "era5_annex3",
+          "period": "1991-2020"
+        }
+      }
+    },
+    "assignments": {
+      "ngso_to_fs": "gaseous_path"
+    }
+  },
+  "execution": {
+    "chunk_frames": 128,
+    "precision": "float64",
+    "realizations": 100,
+    "assignment_sampling": "per_frame",
+    "seed": 42
+  },
+  "protection": {
+    "criteria": [
+      {
+        "id": "long_term_in",
+        "type": "interference_to_noise",
+        "threshold_db": -10.0,
+        "time_percentage": 20.0
+      }
+    ]
+  },
+  "statistics": {
+    "metrics": [
+      "I/N",
+      "I/S"
+    ],
+    "percentiles": [
+      50,
+      95,
+      99
+    ]
+  }
+}
