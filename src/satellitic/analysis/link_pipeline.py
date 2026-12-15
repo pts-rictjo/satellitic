@@ -18,6 +18,7 @@ from .radio import (RadioError, antenna_gain_dbi, ecef_los_to_az_el,
                     thermal_noise_dbw, aggregate_interference_dbw,
                     interference_ratios, db_to_linear, linear_to_db)
 from .avoidance import angular_avoidance_keep_mask
+from .study import LinkGeometryBatch
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,27 @@ class RadioLinkAnalyzer:
         self.execution_dtype = self.trajectory.execution_dtype
         self.planet_index = self.trajectory.primary_body_index(scenario.primary_body)
         self.links = tuple(scenario.links)
+        protection_cfg = study.raw.get('protection', {}) or {}
+        if not isinstance(protection_cfg, dict):
+            raise RadioLinkError('study.protection must be an object')
+        study_criteria = protection_cfg.get('criteria', study.raw.get('protection_criteria'))
+        self.protection_criteria = tuple(
+            scenario.protection_criteria if study_criteria is None else study_criteria
+        )
+        if not all(isinstance(item, dict) for item in self.protection_criteria):
+            raise RadioLinkError('study.protection.criteria must be an array of objects')
+        statistics_cfg = study.raw.get('statistics', {}) or {}
+        if not isinstance(statistics_cfg, dict):
+            raise RadioLinkError('study.statistics must be an object')
+        self.statistics_percentiles = tuple(statistics_cfg.get('percentiles', (50, 95, 99)))
+        if (not self.statistics_percentiles or any(
+                isinstance(x, bool) or not isinstance(x, (int, float)) or not np.isfinite(x) or not 0 <= x <= 100
+                for x in self.statistics_percentiles)):
+            raise RadioLinkError('study.statistics.percentiles must contain values in [0, 100]')
+        metrics = statistics_cfg.get('metrics', ('I/N', 'I/S'))
+        if not isinstance(metrics, (list, tuple)) or not set(metrics).issubset({'I/N', 'I/S'}):
+            raise RadioLinkError("study.statistics.metrics currently supports only 'I/N' and 'I/S'")
+        self.statistics_metrics = tuple(metrics)
         if not self.links:
             raise RadioLinkError('scenario.links must contain at least one satellite-to-ground link definition')
         link_ids = [str(x.get('id', f'link_{i}')) for i,x in enumerate(self.links)]
@@ -280,6 +302,7 @@ class RadioLinkAnalyzer:
             interference_powers = np.full_like(powers, np.nan)
             wanted_powers = np.full_like(powers, np.nan)
             roles = []
+            propagation_records = []
             for link, indices, txid, rxid, tx, rx, point_idx in self._resolved:
                 pat_tx = _pattern(self.scenario.stations[txid], self.scenario); pat_rx = _pattern(self.scenario.stations[rxid], self.scenario)
                 cand_lookup = np.asarray([int(np.searchsorted(all_candidates, i)) for i in indices], dtype=np.int64)
@@ -316,14 +339,65 @@ class RadioLinkAnalyzer:
                         ptx = float(tx.get('power_dbw', tx.get('eirp_dbw', 0.0))) + 10*np.log10(overlap/txbw)
                     radio_mask[:,gi,cand_lookup] |= local_mask
                     loss = np.zeros((T,len(indices)), dtype=np.float64)
-                    prop_name = link.get('propagation_model')
+                    link_id = str(link.get('id', f'link_{self.links.index(link)}'))
+                    prop_name = link.get('propagation_profile', link.get('propagation_model'))
+                    if prop_name is None and link_id in self.propagation_models:
+                        prop_name = link_id  # study-level assignment resolved by StudyPlan
                     if prop_name:
-                        if prop_name not in self.propagation_models:
-                            raise RadioLinkError(f'Propagation model {prop_name!r} is not injected; refusing zero-loss fallback')
-                        loss = np.asarray(self.propagation_models[prop_name](frequency_hz=float(tx['frequency_hz']),
+                        adapter = self.propagation_models.get(link_id, self.propagation_models.get(str(prop_name)))
+                        if adapter is None:
+                            raise RadioLinkError(f'Propagation model/profile {prop_name!r} for link {link_id!r} is not injected; refusing zero-loss fallback')
+                        link_geometry = LinkGeometryBatch(
+                            time_s=times,
+                            distance_m=distance[:,gi,cand_lookup],
+                            azimuth_deg=az[:,gi,cand_lookup],
+                            elevation_deg=el[:,gi,cand_lookup],
+                            line_of_sight_sat_to_ground=los_sat_to_ground[:,gi,cand_lookup,:],
+                            satellite_position_relative_m=sat_rel[:,cand_lookup,:],
+                            satellite_position_inertial_m=sat_abs[:,cand_lookup,:],
+                            ground_position_inertial_m=ground[:,gi,:],
+                            ground_position_body_fixed_m=self.ground_body[gi],
+                            planet_center_inertial_m=planet,
+                            ground_latitude_deg=point.latitude_deg,
+                            ground_longitude_deg=point.longitude_deg,
+                            ground_height_m=point.height_m,
+                            spin_axis_inertial=tuple(self.scenario.orientation.spin_axis_inertial),
+                            angular_rate_rad_s=self.scenario.orientation.angular_rate_rad_s,
+                            prime_meridian_angle_rad=self.scenario.orientation.prime_meridian_angle_rad,
+                            valid_mask=local_mask,
+                            satellite_velocity_relative_m_s=txvel,
+                        )
+                        prop_result = adapter(frequency_hz=float(tx['frequency_hz']),
                             elevation_deg=el[:,gi,cand_lookup], latitude_deg=point.latitude_deg,
-                            longitude_deg=point.longitude_deg, height_m=point.height_m),dtype=np.float64)
-                        loss = np.broadcast_to(loss, (T,len(indices)))
+                            longitude_deg=point.longitude_deg, height_m=point.height_m,
+                            distance_m=distance[:,gi,cand_lookup], time_s=times,
+                            geometry=link_geometry,
+                            link_id=link_id, transmitter_station_id=txid,
+                            receiver_station_id=rxid)
+                        # Structured pyitu adapters return PropagationOutput; legacy
+                        # callables may continue returning plain attenuation arrays.
+                        result_mode = getattr(prop_result, 'mode', 'deterministic')
+                        if result_mode != 'deterministic':
+                            raise RadioLinkError(
+                                f'Propagation profile {prop_name!r} returned mode {result_mode!r}; '
+                                'the current frame-by-frame RadioLinkAnalyzer only consumes deterministic attenuation. '
+                                'Statistical and stochastic execution require their dedicated study operators.'
+                            )
+                        attenuation = getattr(prop_result, 'attenuation_db', prop_result)
+                        loss = np.asarray(attenuation, dtype=np.float64)
+                        if hasattr(prop_result, 'model'):
+                            propagation_records.append({
+                                'link_id': link_id, 'model': prop_result.model,
+                                'mode': result_mode, 'edition': getattr(prop_result, 'edition', None),
+                                'diagnostics': getattr(prop_result, 'diagnostics', {}),
+                            })
+                        try:
+                            loss = np.broadcast_to(loss, (T,len(indices)))
+                        except ValueError as exc:
+                            raise RadioLinkError(
+                                f'Propagation model {prop_name!r} returned shape {loss.shape}; '
+                                f'expected a value broadcastable to {(T, len(indices))}'
+                            ) from exc
                         if np.any(~np.isfinite(loss)) or np.any(loss<0): raise RadioLinkError('Propagation model returned invalid attenuation')
                     effective_tx_gain = txgain if 'power_dbw' in tx else np.zeros_like(txgain)
                     pr = (ptx + effective_tx_gain + rxgain - free_space_path_loss_db(distance[:,gi,cand_lookup],float(tx['frequency_hz']))
@@ -364,7 +438,8 @@ class RadioLinkAnalyzer:
             yield RadioLinkBatchResult(batch.frame_start,times,all_candidates,tuple(str(x[0].get('id',i)) for i,x in enumerate(self._resolved)),
                 visible,service,avoidance_mask,radio_mask,powers,interference_agg,wanted_agg,noise,in_db,is_db,
                 {'avoidance_backend':sorted(avoidance_backends),'candidate_global_indices':all_candidates.tolist(),
-                 'read_global_indices':batch.particle_indices.tolist(),'roles':roles})
+                 'read_global_indices':batch.particle_indices.tolist(),'roles':roles,
+                 'propagation':propagation_records})
 
     def run(self):
         # Retain only per-frame/per-observer summaries. The full T×G×S link
@@ -382,12 +457,23 @@ class RadioLinkAnalyzer:
         is_values=np.concatenate(is_chunks,axis=0)
         def describe(values):
             mask=~np.isnan(values)  # -inf is a valid no-interference observation.
-            return {'valid_samples':int(mask.sum()),
-                    'mean_db':float(np.mean(values[mask])) if mask.any() else None,
-                    'p95_db':float(np.quantile(values[mask],0.95,method='inverted_cdf')) if mask.any() else None,
-                    'p99_db':float(np.quantile(values[mask],0.99,method='inverted_cdf')) if mask.any() else None}
+            valid=values[mask]
+            percentiles = {
+                str(float(p)): (float(np.quantile(valid, float(p)/100.0, method='inverted_cdf'))
+                                if valid.size else None)
+                for p in self.statistics_percentiles
+            }
+            result = {'valid_samples':int(mask.sum()),
+                      'mean_db':float(np.mean(valid)) if valid.size else None,
+                      'percentiles_db':percentiles}
+            # Preserve the established summary keys for existing consumers.
+            for p in (95.0, 99.0):
+                result[f'p{int(p)}_db'] = (
+                    float(np.quantile(valid, p/100.0, method='inverted_cdf')) if valid.size else None
+                )
+            return result
         criteria=[]
-        for criterion in self.scenario.protection_criteria:
+        for criterion in self.protection_criteria:
             ctype=str(criterion.get('type','')).casefold()
             if ctype in ('interference_to_noise','i_n','in'):
                 values=in_values; metric='I/N'
@@ -420,5 +506,8 @@ class RadioLinkAnalyzer:
             'execution_precision':self.trajectory.execution_precision,'frames':int(frames),
             'satellite_count':len(satellite_ids),'link_count':len(self._resolved),
             'preflight':self.preflight_report(),
-            'statistics':{'in_db':describe(in_values),'is_db':describe(is_values)},
+            'statistics':{**({'in_db':describe(in_values)} if 'I/N' in self.statistics_metrics else {}),
+                          **({'is_db':describe(is_values)} if 'I/S' in self.statistics_metrics else {}),
+                          'requested_metrics':list(self.statistics_metrics),
+                          'requested_percentiles':list(self.statistics_percentiles)},
             'protection_criteria':criteria}

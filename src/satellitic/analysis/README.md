@@ -391,12 +391,43 @@ not zero-loss fallbacks.
 - Satellite antenna orientation is nadir/along-track, not full spacecraft
   attitude; pointing overrides are not yet transformed into antenna boresight
   coordinates. Pattern grids are absolute in their local frame.
-- Propagation is a strict injected adapter. Atmospheric ray segmentation,
-  ERA5 field sampling and direct P.676/P.618 orchestration are not yet built
-  into this class.
+- Propagation is a strict injected adapter. The study execution layer now
+  includes spherical straight-line atmospheric ray segmentation and a
+  preloaded-field bridge to pyitu P.676-13. The `AtmosphereRegionManager`
+  adds regional tile planning, antimeridian splitting and bounded tile caching.
+  Refractive ray bending and P.618/P.619 operators remain future work.
 - Multiple distinct receiver stations at the same ground point are rejected
   rather than silently aggregated into one victim. Use one receiver identity
   per point in this pipeline slice.
 - Monte Carlo antenna/pointing distributions and short-/long-term protection
   criteria are not yet sampled/evaluated by this pipeline. It reports per-frame
   I/N and I/S arrays and aggregate descriptive statistics.
+
+
+## Compiled study execution layer (0.3.0)
+
+The versioned `satellitic.study` input accepts schema version 2 with typed
+propagation profiles and link assignments. Compile a scenario and study using
+`RadioStudyRunner`; it resolves propagation profiles against the optional
+`pyitu.registry`, validates recommendation editions/status, prepares a
+precision-aware `PropagationContext`, and checks that every assigned profile
+has an injected adapter before trajectory streaming.
+
+`StudyResult` wraps the radio-link report with a reproducibility manifest and
+can be written with `write_json()`. `PropagationOutput` carries attenuation,
+model/mode/edition, component outputs and diagnostics. Existing callable
+propagation models remain supported for backward compatibility.
+
+The `make_pyitu_p676_batch_adapter(ray_provider)` helper connects the current
+pyitu NumPy or JAX P.676 spatial batch integrator. The provider constructs spherical straight-line ray segments, samples a
+prepared field or a region manager, and supplies atmospheric states to P.676.
+`run_p676_segment_convergence()` and `benchmark_p676_backends()` support
+resolution checks and NumPy/JAX timing. The current frame-wise radio analyzer
+only accepts deterministic attenuation. Statistical and stochastic modes are represented in the schema
+but are rejected by this executor until their dedicated aggregation and
+realization operators are implemented. See
+`doc/STUDY_EXECUTION_0.3.0.md` for the interface contract and example.
+
+See `doc/ATMOSPHERIC_RAY_INTEGRATION_0.3.2.md` for regional tile planning,
+antimeridian handling, convergence checks, backend benchmarking and the
+explicit boundary before P.618.

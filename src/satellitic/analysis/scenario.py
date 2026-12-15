@@ -240,8 +240,8 @@ class StudyRecipe:
     @classmethod
     def from_json(cls, source, *, planet_definition=None):
         raw, path = _read_json(source)
-        if raw.get('schema') != 'satellitic.study' or raw.get('schema_version') != 1:
-            raise ScenarioError("Expected schema='satellitic.study', schema_version=1")
+        if raw.get('schema') != 'satellitic.study' or raw.get('schema_version') not in (1, 2):
+            raise ScenarioError("Expected schema='satellitic.study', schema_version=1 or 2")
         study, execution = raw.get('study', {}), raw.get('execution', {})
         vis = raw.get('visibility', {})
         chunk, seed = execution.get('chunk_frames', 128), execution.get('seed', 0)

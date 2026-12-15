@@ -1,0 +1,241 @@
+"""Optional pyitu atmosphere sampling bridge for atmospheric ray batches."""
+from __future__ import annotations
+from typing import Any
+import numpy as np
+
+from .ray_geometry import build_spherical_atmospheric_rays
+from .study import StudyPlanError
+
+
+class PyITUAtmosphereRayProvider:
+    """Construct atmospheric rays and sample either a field or region manager.
+
+    Pass a prepared ``AtmosphericField`` for a fixed region, or an
+    ``AtmosphereRegionManager`` for chunk-wise regional tile planning. The
+    latter handles antimeridian footprints and bounded in-memory tile reuse.
+    """
+
+    def __init__(self, field, *, reference_radius_m: float,
+                 atmosphere_top_km: float | None = None, segment_count: int = 64):
+        self.field = field
+        self.reference_radius_m = float(reference_radius_m)
+        self.segment_count = int(segment_count)
+        self._requested_top_km = atmosphere_top_km
+        if self.reference_radius_m <= 0 or self.segment_count < 1:
+            raise ValueError("reference radius and segment count must be positive")
+        self._is_manager = isinstance(field, AtmosphereRegionManager)
+        if self._is_manager:
+            self.atmosphere_top_km = None if atmosphere_top_km is None else float(atmosphere_top_km)
+        else:
+            z = np.asarray(field.altitude_km_amsl, dtype=np.float64)
+            with np.errstate(all="ignore"):
+                column_tops = np.nanmax(np.where(np.isfinite(z), z, np.nan), axis=-1)
+            common_top = float(np.nanmin(column_tops))
+            if not np.isfinite(common_top) or common_top <= 0:
+                raise ValueError("prepared atmosphere field has no positive common upper altitude")
+            self.atmosphere_top_km = common_top if atmosphere_top_km is None else float(atmosphere_top_km)
+            if not np.isfinite(self.atmosphere_top_km) or self.atmosphere_top_km <= 0:
+                raise ValueError("atmosphere_top_km must be finite and positive")
+            if self.atmosphere_top_km > common_top:
+                raise ValueError(
+                    f"atmosphere_top_km={self.atmosphere_top_km:g} exceeds the prepared field's "
+                    f"common vertical coverage ({common_top:g} km); choose a lower top or a wider/higher-coverage source"
+                )
+
+    def with_segment_count(self, segment_count: int):
+        return PyITUAtmosphereRayProvider(
+            self.field, reference_radius_m=self.reference_radius_m,
+            atmosphere_top_km=self._requested_top_km, segment_count=segment_count)
+
+    def __call__(self, *, profile, context, geometry, **link_inputs) -> dict[str, Any]:
+        try:
+            from pyitu.atmosphere import sample_field
+        except ImportError as exc:
+            raise StudyPlanError("PyITUAtmosphereRayProvider requires pyitu") from exc
+        if self._is_manager:
+            rays, fields, top_km = self.field.prepare_for_geometry(
+                geometry, reference_radius_m=self.reference_radius_m,
+                atmosphere_top_km=self._requested_top_km,
+                segment_count=self.segment_count)
+            state = self.field.sample(fields, rays.latitude_deg, rays.longitude_deg,
+                                      rays.altitude_km_amsl)
+        else:
+            rays = build_spherical_atmospheric_rays(
+                geometry, reference_radius_m=self.reference_radius_m,
+                atmosphere_top_km=self.atmosphere_top_km,
+                segment_count=self.segment_count)
+            top_km = self.atmosphere_top_km
+            state = sample_field(self.field, rays.latitude_deg, rays.longitude_deg,
+                                 rays.altitude_km_amsl)
+        uncovered = rays.valid_segment_mask & ~np.asarray(state.valid, dtype=bool)
+        if np.any(uncovered):
+            count = int(np.count_nonzero(uncovered))
+            raise StudyPlanError(
+                f"Atmospheric field does not cover {count} valid ray segment(s); "
+                "prepare a wider regional tile or check the atmosphere top/altitude domain")
+        mask = rays.valid_segment_mask & np.asarray(state.valid, dtype=bool)
+        return {
+            "pressure_dry_hpa": np.asarray(state.pressure_dry_hpa),
+            "vapour_pressure_hpa": np.asarray(state.water_vapour_pressure_hpa),
+            "temperature_k": np.asarray(state.temperature_k),
+            "segment_length_km": rays.segment_length_km,
+            "valid_segment_mask": mask,
+            "latitude_deg": rays.latitude_deg,
+            "longitude_deg": rays.longitude_deg,
+            "altitude_km_amsl": rays.altitude_km_amsl,
+            "path_length_km": rays.path_length_km,
+            "ray_segment_count": rays.segment_count,
+            "atmosphere_top_km": top_km,
+        }
+
+
+class AtmosphereRegionManager:
+    """Chunk-local regional tile planner with antimeridian-aware LRU caching.
+
+    ``source`` follows the pyitu AtmosphereSource contract. The manager keeps
+    a small in-memory LRU and delegates persistent caching to
+    ``load_cached_region`` when the source provides it.
+    """
+
+    def __init__(self, source, *, margin_deg: float = 0.5,
+                 max_cached_tiles: int = 8, max_longitude_span_deg: float = 180.0):
+        from collections import OrderedDict
+        self.source = source
+        self.margin_deg = float(margin_deg)
+        self.max_cached_tiles = int(max_cached_tiles)
+        self.max_longitude_span_deg = float(max_longitude_span_deg)
+        if self.margin_deg < 0 or self.max_cached_tiles < 1:
+            raise ValueError("margin_deg must be non-negative and max_cached_tiles positive")
+        if not 0 < self.max_longitude_span_deg <= 360:
+            raise ValueError("max_longitude_span_deg must lie in (0, 360]")
+        self._tiles = OrderedDict()
+        self._active_tiles = []
+
+    @staticmethod
+    def _normalise_longitude(lon):
+        out = (np.asarray(lon, dtype=np.float64) + 180.0) % 360.0 - 180.0
+        # Preserve positive 180 at the source's eastern boundary.
+        return np.where(np.isclose(out, -180.0) & (np.asarray(lon) > 0), 180.0, out)
+
+    def _longitude_regions(self, lon):
+        values = self._normalise_longitude(lon).ravel()
+        values = values[np.isfinite(values)]
+        if values.size == 0:
+            raise StudyPlanError("No finite ray longitudes available for atmosphere tile planning")
+        lo, hi = float(values.min()), float(values.max())
+        if hi - lo <= 180.0:
+            if hi - lo > self.max_longitude_span_deg:
+                raise StudyPlanError("Atmospheric longitude span exceeds configured tile limit; use smaller trajectory chunks")
+            return [(lo, hi)]
+        # A wide [-180,+180] range usually represents a compact region crossing
+        # the antimeridian. Split it into the two source-grid edge tiles.
+        neg = values[values < 0.0]
+        pos = values[values >= 0.0]
+        regions = []
+        if pos.size:
+            regions.append((float(pos.min()), 180.0))
+        if neg.size:
+            regions.append((-180.0, float(neg.max())))
+        span = sum(b - a for a, b in regions)
+        if span > self.max_longitude_span_deg:
+            raise StudyPlanError(
+                f"Ray footprint spans {span:.2f} degrees of longitude; reduce trajectory chunk size "
+                "or explicitly increase max_longitude_span_deg"
+            )
+        return regions
+
+    def _load_tile(self, lat_bounds, lon_bounds):
+        # Stable grid-aligned bounds prevent tiny chunk-to-chunk differences
+        # from defeating the LRU and pyitu's persistent tile cache.
+        meta = self.source.metadata() if hasattr(self.source, "metadata") else None
+        dlat = float(getattr(meta, "latitude_resolution_deg", None) or 0.25)
+        dlon = float(getattr(meta, "longitude_resolution_deg", None) or 0.25)
+        lat0 = max(-90.0, np.floor(lat_bounds[0] / dlat) * dlat)
+        lat1 = min(90.0, np.ceil(lat_bounds[1] / dlat) * dlat)
+        lon0 = max(-180.0, np.floor(lon_bounds[0] / dlon) * dlon)
+        lon1 = min(180.0, np.ceil(lon_bounds[1] / dlon) * dlon)
+        key = (round(float(lat0), 6), round(float(lat1), 6),
+               round(float(lon0), 6), round(float(lon1), 6), self.margin_deg)
+        if key in self._tiles:
+            field = self._tiles.pop(key)
+            self._tiles[key] = field
+            return field
+        loader = getattr(self.source, "load_cached_region", self.source.load_region)
+        field = loader((float(lat0), float(lat1)), (float(lon0), float(lon1)),
+                       margin_deg=self.margin_deg)
+        self._tiles[key] = field
+        while len(self._tiles) > self.max_cached_tiles:
+            self._tiles.popitem(last=False)
+        return field
+
+    @staticmethod
+    def _common_top(fields):
+        tops = []
+        for field in fields:
+            z = np.asarray(field.altitude_km_amsl, dtype=np.float64)
+            column_tops = np.nanmax(np.where(np.isfinite(z), z, np.nan), axis=-1)
+            tops.append(float(np.nanmin(column_tops)))
+        top = float(np.nanmin(tops))
+        if not np.isfinite(top) or top <= 0:
+            raise StudyPlanError("Prepared atmospheric tiles have no positive common upper altitude")
+        return top
+
+    def prepare_for_geometry(self, geometry, *, reference_radius_m: float,
+                             atmosphere_top_km: float | None, segment_count: int):
+        # A preliminary 100-km ray gives a conservative horizontal footprint.
+        # The actual path is rebuilt after the loaded tile's vertical coverage
+        # has been inspected, so no extrapolated upper-atmosphere tail is used.
+        requested = 100.0 if atmosphere_top_km is None else float(atmosphere_top_km)
+        preliminary = build_spherical_atmospheric_rays(
+            geometry, reference_radius_m=reference_radius_m,
+            atmosphere_top_km=requested, segment_count=segment_count)
+        lat = preliminary.latitude_deg[preliminary.valid_segment_mask]
+        lon = preliminary.longitude_deg[preliminary.valid_segment_mask]
+        if lat.size == 0:
+            return preliminary, [], requested
+        lat_bounds = (max(-90.0, float(np.min(lat))), min(90.0, float(np.max(lat))))
+        regions = self._longitude_regions(lon)
+        fields = [self._load_tile(lat_bounds, region) for region in regions]
+        common_top = self._common_top(fields)
+        if atmosphere_top_km is not None and requested > common_top:
+            raise StudyPlanError(
+                f"Requested atmosphere top {requested:g} km exceeds loaded tile coverage {common_top:g} km")
+        actual_top = common_top if atmosphere_top_km is None else requested
+        rays = build_spherical_atmospheric_rays(
+            geometry, reference_radius_m=reference_radius_m,
+            atmosphere_top_km=actual_top, segment_count=segment_count)
+        # Re-evaluate the exact ray footprint in case the lower top changes it.
+        lat2 = rays.latitude_deg[rays.valid_segment_mask]
+        lon2 = rays.longitude_deg[rays.valid_segment_mask]
+        if lat2.size:
+            regions2 = self._longitude_regions(lon2)
+            fields = [self._load_tile((max(-90.0, float(lat2.min())),
+                                       min(90.0, float(lat2.max()))), r) for r in regions2]
+        self._active_tiles = fields
+        return rays, fields, actual_top
+
+    def sample(self, fields, latitude_deg, longitude_deg, altitude_km_amsl):
+        try:
+            from pyitu.atmosphere import sample_field
+        except ImportError as exc:
+            raise StudyPlanError("AtmosphereRegionManager requires pyitu") from exc
+        from pyitu.atmosphere import AtmosphericState
+        lat, lon, alt = np.broadcast_arrays(np.asarray(latitude_deg, float),
+                                             self._normalise_longitude(longitude_deg),
+                                             np.asarray(altitude_km_amsl, float))
+        shape = lat.shape
+        outputs = {k: np.full(shape, np.nan, dtype=np.float64)
+                   for k in ("pressure_total_hpa", "temperature_k", "water_vapour_density_g_m3")}
+        valid = np.zeros(shape, dtype=bool)
+        for field in fields:
+            state = sample_field(field, lat, lon, alt)
+            take = np.asarray(state.valid, dtype=bool) & ~valid
+            for key in outputs:
+                outputs[key][take] = np.asarray(getattr(state, key))[take]
+            valid |= np.asarray(state.valid, dtype=bool)
+        p = outputs["pressure_total_hpa"]
+        t = outputs["temperature_k"]
+        rho = outputs["water_vapour_density_g_m3"]
+        e = rho * t / 216.7
+        valid &= np.isfinite(p) & np.isfinite(t) & np.isfinite(rho) & (p >= e) & (rho >= 0)
+        return AtmosphericState(p, t, rho, alt, e, p - e, valid)

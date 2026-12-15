@@ -6,6 +6,17 @@ from .visibility import (
 )
 from .pointing import PointingSample, PointingError, resolve_pointing
 from .link_pipeline import RadioLinkAnalyzer, RadioLinkBatchResult, RadioLinkError
+from .study import (StudyPlan, StudyPlanError, RadioStudyRunner, StudyResult,
+                    PropagationProfile, PropagationOutput, PropagationContext, PropagationAdapter,
+                    PyITUP676BatchAdapter, make_pyitu_p676_batch_adapter,
+                    LinkGeometryBatch)
+from .ray_geometry import AtmosphericRayBatch, build_spherical_atmospheric_rays
+from .atmosphere import PyITUAtmosphereRayProvider, AtmosphereRegionManager
+from .convergence import P676ConvergenceResult, run_p676_segment_convergence, benchmark_p676_backends
+from .p676_campaign import (CampaignStation, P676CampaignConfig, build_campaign_geometry,
+                            analytic_spherical_shell_path_km, run_p676_clear_sky_campaign,
+                            run_homogeneous_azimuth_invariance_check, compare_standard_profile_with_itur,
+                            run_p835_standard_profile_reference_suite)
 from .avoidance import (AvoidanceError, AngularAvoidanceResult, angular_avoidance_keep_mask, combine_eligibility_mask)
 from .radio import (
     RadioError, LinkGeometry, enu_basis, ecef_los_to_az_el,
@@ -23,6 +34,16 @@ __all__ = [
     'VisibilityAnalyzer', 'VisibilityBatchResult', 'BaselineAnalyzer', 'BaselineBatchResult',
     'PointingSample', 'PointingError', 'resolve_pointing',
     'RadioLinkAnalyzer', 'RadioLinkBatchResult', 'RadioLinkError',
+    'StudyPlan', 'StudyPlanError', 'RadioStudyRunner', 'StudyResult',
+    'PropagationProfile', 'PropagationOutput', 'PropagationContext', 'PropagationAdapter',
+    'PyITUP676BatchAdapter', 'make_pyitu_p676_batch_adapter', 'LinkGeometryBatch',
+    'AtmosphericRayBatch', 'build_spherical_atmospheric_rays', 'PyITUAtmosphereRayProvider',
+    'AtmosphereRegionManager', 'P676ConvergenceResult', 'run_p676_segment_convergence',
+    'benchmark_p676_backends',
+    'CampaignStation', 'P676CampaignConfig', 'build_campaign_geometry',
+    'analytic_spherical_shell_path_km', 'run_p676_clear_sky_campaign',
+    'run_homogeneous_azimuth_invariance_check', 'compare_standard_profile_with_itur',
+    'run_p835_standard_profile_reference_suite',
     'AvoidanceError', 'AngularAvoidanceResult', 'angular_avoidance_keep_mask', 'combine_eligibility_mask',
     'RadioError', 'LinkGeometry', 'enu_basis', 'ecef_los_to_az_el',
     'antenna_gain_dbi', 'spectral_overlap_hz', 'free_space_path_loss_db',
