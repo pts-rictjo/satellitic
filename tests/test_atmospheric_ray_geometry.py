@@ -317,3 +317,84 @@ def test_region_manager_samples_real_ray_crossing_antimeridian():
     result = provider(profile=None, context=None, geometry=g)
     assert result["valid_segment_mask"].all()
     assert len(manager._tiles) == 2
+
+
+def test_provider_coverage_failure_includes_pyitu_corner_diagnostics():
+    pytest.importorskip("pyitu")
+    from pyitu.atmosphere import AtmosphereMetadata, AtmosphericField
+    from satellitic.analysis.atmosphere import PyITUAtmosphereRayProvider
+
+    axis = np.array([59.25, 59.50])
+    lon = np.array([18.00, 18.25])
+    alt_axis = np.array([0.030, 50.0, 100.0])
+    shape = (2, 2, 3)
+    field = AtmosphericField(
+        axis, lon, np.broadcast_to(alt_axis, shape).copy(),
+        np.broadcast_to(np.array([1000.0, 500.0, 1.0]), shape).copy(),
+        np.broadcast_to(np.array([280.0, 250.0, 200.0]), shape).copy(),
+        np.broadcast_to(np.array([5.0, 1.0, 0.001]), shape).copy(),
+        AtmosphereMetadata("test", "synthetic", "test", None),
+    )
+    uncovered = np.array([[[True]]])
+    details = PyITUAtmosphereRayProvider._diagnose_uncovered_samples(
+        [field], np.array([[[59.33257]]]), np.array([[[18.07]]]),
+        np.array([[[0.025]]]), uncovered,
+    )
+    assert details[0]["inside_horizontal_tile"]
+    assert "pressure_total_hpa_below_range" in details[0]["reasons"]
+    assert len(details[0]["corners"]) == 4
+
+
+def test_provider_opt_in_lower_boundary_extension_reports_per_column():
+    pytest.importorskip("pyitu")
+    from pyitu.atmosphere import AtmosphereMetadata, AtmosphericField
+    from satellitic.analysis import StudyPlanError
+
+    axis = np.array([-1.0, 1.0])
+    alt_axis = np.array([0.030, 0.060, 0.100])
+    shape = (2, 2, 3)
+    field = AtmosphericField(
+        axis, axis, np.broadcast_to(alt_axis, shape).copy(),
+        np.broadcast_to(np.array([1008.0, 700.0, 300.0]), shape).copy(),
+        np.broadcast_to(np.array([280.0, 260.0, 220.0]), shape).copy(),
+        np.broadcast_to(np.array([6.7, 3.0, 0.1]), shape).copy(),
+        AtmosphereMetadata("test", "synthetic", "test", None),
+    )
+    g = geometry((R_EARTH + 500_000.0, 0.0, 0.0))
+    strict = PyITUAtmosphereRayProvider(
+        field, reference_radius_m=R_EARTH, atmosphere_top_km=0.1, segment_count=4)
+    with pytest.raises(StudyPlanError, match="does not extrapolate"):
+        strict(profile=None, context=None, geometry=g)
+
+    provider = PyITUAtmosphereRayProvider(
+        field, reference_radius_m=R_EARTH, atmosphere_top_km=0.1,
+        segment_count=4, lower_boundary_extension_max_m=20.0)
+    result = provider(profile=None, context=None, geometry=g)
+    assert result["valid_segment_mask"].all()
+    report = result["near_surface_extension"]
+    assert report["target_minimum_ray_altitude_km_amsl"] == pytest.approx(0.0125)
+    assert report["is_itu_r_p835_extrapolation"] is False
+    assert report["tiles"][0]["extended_column_count"] == 4
+    assert report["tiles"][0]["max_applied_extension_m"] == pytest.approx(17.5)
+    assert provider.extension_reports[0]["segment_count"] == 4
+
+
+def test_provider_lower_boundary_extension_rejects_excessive_gap():
+    pytest.importorskip("pyitu")
+    from pyitu.atmosphere import AtmosphereMetadata, AtmosphericField
+    from satellitic.analysis import StudyPlanError
+    axis = np.array([-1.0, 1.0])
+    alt_axis = np.array([0.030, 0.060, 0.100])
+    shape = (2, 2, 3)
+    field = AtmosphericField(
+        axis, axis, np.broadcast_to(alt_axis, shape).copy(),
+        np.broadcast_to(np.array([1008.0, 700.0, 300.0]), shape).copy(),
+        np.broadcast_to(np.array([280.0, 260.0, 220.0]), shape).copy(),
+        np.broadcast_to(np.array([6.7, 3.0, 0.1]), shape).copy(),
+        AtmosphereMetadata("test", "synthetic", "test", None),
+    )
+    provider = PyITUAtmosphereRayProvider(
+        field, reference_radius_m=R_EARTH, atmosphere_top_km=0.1,
+        segment_count=4, lower_boundary_extension_max_m=10.0)
+    with pytest.raises(StudyPlanError, match="does not extrapolate"):
+        provider(profile=None, context=None, geometry=geometry((R_EARTH + 500_000.0, 0.0, 0.0)))

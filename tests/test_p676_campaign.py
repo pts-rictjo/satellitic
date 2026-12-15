@@ -22,6 +22,15 @@ def test_campaign_config_rejects_bad_segment_sequence_and_coordinates():
         P676CampaignConfig.from_dict({"stations": [{"id": "bad", "latitude_deg": 91, "longitude_deg": 0}]})
 
 
+def test_campaign_config_lower_boundary_extension_is_opt_in_and_validated():
+    strict = P676CampaignConfig.from_dict({})
+    assert strict.lower_boundary_extension_max_m is None
+    enabled = P676CampaignConfig.from_dict({"lower_boundary_extension_max_m": 20.0})
+    assert enabled.lower_boundary_extension_max_m == 20.0
+    with pytest.raises(ValueError, match="non-negative"):
+        P676CampaignConfig.from_dict({"lower_boundary_extension_max_m": -1.0})
+
+
 def test_virtual_geometry_matches_analytic_spherical_shell_intersection():
     cfg = P676CampaignConfig(
         azimuths_deg=(0, 90, 180, 270), elevations_deg=(5, 10, 30, 90),
@@ -97,6 +106,7 @@ def test_campaign_runner_writes_a_machine_readable_report(tmp_path):
     cfg = P676CampaignConfig(
         name="smoke", azimuths_deg=(0.0, 90.0), elevations_deg=(30.0, 90.0),
         frequencies_ghz=(10.0,), segment_counts=(8, 16),
+        lower_boundary_extension_max_m=20.0,
         stations=(CampaignStation("equator", 0.0, 0.0),),
     )
     output = tmp_path / "campaign.json"
@@ -107,6 +117,9 @@ def test_campaign_runner_writes_a_machine_readable_report(tmp_path):
     assert report["summary"]["geometry_passed"] is True
     assert report["summary"]["path_case_count"] == 4
     assert report["cases"][0]["resolved_atmosphere_top_km"] == 80.0
+    extension_runs = report["cases"][0]["near_surface_extension"]
+    assert [x["segment_count"] for x in extension_runs] == [8, 16]
+    assert all(x["tiles"][0]["already_covered_column_count"] > 0 for x in extension_runs)
     assert report["summary"]["overall_status"] == "incomplete_independent_reference_not_run"
 
 
