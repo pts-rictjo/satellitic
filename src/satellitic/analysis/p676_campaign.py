@@ -45,6 +45,7 @@ class P676CampaignConfig:
         CampaignStation("singapore", 1.35, 103.82),
         CampaignStation("tromso", 69.65, 18.96),
     ))
+    lower_boundary_extension_max_m: float | None = None
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "P676CampaignConfig":
@@ -57,6 +58,9 @@ class P676CampaignConfig:
             reference_radius_m=float(raw.get("reference_radius_m", cls.reference_radius_m)),
             atmosphere_top_km=(None if raw.get("atmosphere_top_km", cls.atmosphere_top_km) is None
                                else float(raw.get("atmosphere_top_km", cls.atmosphere_top_km))),
+            lower_boundary_extension_max_m=(
+                None if raw.get("lower_boundary_extension_max_m", cls.lower_boundary_extension_max_m) is None
+                else float(raw.get("lower_boundary_extension_max_m", cls.lower_boundary_extension_max_m))),
             endpoint_distance_km=float(raw.get("endpoint_distance_km", cls.endpoint_distance_km)),
             azimuths_deg=tuple(map(float, raw.get("azimuths_deg", cls.azimuths_deg))),
             elevations_deg=tuple(map(float, raw.get("elevations_deg", cls.elevations_deg))),
@@ -84,6 +88,10 @@ class P676CampaignConfig:
                 raise ValueError(f"{name} must be finite and positive")
         if self.atmosphere_top_km is not None and (not math.isfinite(self.atmosphere_top_km) or self.atmosphere_top_km <= 0):
             raise ValueError("atmosphere_top_km must be finite and positive when specified")
+        if (self.lower_boundary_extension_max_m is not None and
+                (not math.isfinite(self.lower_boundary_extension_max_m) or
+                 self.lower_boundary_extension_max_m < 0)):
+            raise ValueError("lower_boundary_extension_max_m must be finite and non-negative when specified")
         if len(self.segment_counts) < 2 or tuple(sorted(set(self.segment_counts))) != self.segment_counts or self.segment_counts[0] < 2:
             raise ValueError("segment_counts must be strictly increasing and contain at least two values >= 2")
         for name, values, lower, upper in (
@@ -188,6 +196,7 @@ def run_p676_clear_sky_campaign(config: P676CampaignConfig, atmosphere_source, *
         "configuration": {
             "reference_radius_m": config.reference_radius_m,
             "atmosphere_top_km": config.atmosphere_top_km,
+            "lower_boundary_extension_max_m": config.lower_boundary_extension_max_m,
             "endpoint_distance_km": config.endpoint_distance_km,
             "azimuths_deg": list(config.azimuths_deg),
             "elevations_deg": list(config.elevations_deg),
@@ -222,8 +231,10 @@ def run_p676_clear_sky_campaign(config: P676CampaignConfig, atmosphere_source, *
             manager, reference_radius_m=config.reference_radius_m,
             atmosphere_top_km=config.atmosphere_top_km,
             segment_count=config.segment_counts[0],
+            lower_boundary_extension_max_m=config.lower_boundary_extension_max_m,
         )
         for frequency in config.frequencies_ghz:
+            extension_report_start = len(provider.extension_reports)
             result = run_p676_segment_convergence(
                 geometry, provider, frequency_hz=frequency * 1e9,
                 segment_counts=config.segment_counts,
@@ -270,6 +281,7 @@ def run_p676_clear_sky_campaign(config: P676CampaignConfig, atmosphere_source, *
                 "rms_delta_db_by_pair": list(result.rms_delta_db),
                 "converged": all(x["converged"] for x in path_rows),
                 "paths": path_rows,
+                "near_surface_extension": list(provider.extension_reports[extension_report_start:]),
             })
     max_geom_error = max(geometry_errors, default=0.0)
     report["geometry"] = {

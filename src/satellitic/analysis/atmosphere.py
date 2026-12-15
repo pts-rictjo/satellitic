@@ -16,11 +16,20 @@ class PyITUAtmosphereRayProvider:
     """
 
     def __init__(self, field, *, reference_radius_m: float,
-                 atmosphere_top_km: float | None = None, segment_count: int = 64):
+                 atmosphere_top_km: float | None = None, segment_count: int = 64,
+                 lower_boundary_extension_max_m: float | None = None,
+                 _extension_reports=None):
         self.field = field
         self.reference_radius_m = float(reference_radius_m)
         self.segment_count = int(segment_count)
         self._requested_top_km = atmosphere_top_km
+        self.lower_boundary_extension_max_m = (None if lower_boundary_extension_max_m is None
+                                               else float(lower_boundary_extension_max_m))
+        self.extension_reports = [] if _extension_reports is None else _extension_reports
+        if (self.lower_boundary_extension_max_m is not None and
+                (not np.isfinite(self.lower_boundary_extension_max_m) or
+                 self.lower_boundary_extension_max_m < 0)):
+            raise ValueError("lower_boundary_extension_max_m must be finite and non-negative")
         if self.reference_radius_m <= 0 or self.segment_count < 1:
             raise ValueError("reference radius and segment count must be positive")
         self._is_manager = isinstance(field, AtmosphereRegionManager)
@@ -45,7 +54,54 @@ class PyITUAtmosphereRayProvider:
     def with_segment_count(self, segment_count: int):
         return PyITUAtmosphereRayProvider(
             self.field, reference_radius_m=self.reference_radius_m,
-            atmosphere_top_km=self._requested_top_km, segment_count=segment_count)
+            atmosphere_top_km=self._requested_top_km, segment_count=segment_count,
+            lower_boundary_extension_max_m=self.lower_boundary_extension_max_m,
+            _extension_reports=self.extension_reports)
+
+    @staticmethod
+    def _diagnose_uncovered_samples(fields, latitude_deg, longitude_deg,
+                                    altitude_km_amsl, uncovered, limit=8):
+        """Explain failed samples using pyitu's observational coverage diagnostic."""
+        lat = np.asarray(latitude_deg, dtype=np.float64)
+        lon = np.asarray(longitude_deg, dtype=np.float64)
+        alt = np.asarray(altitude_km_amsl, dtype=np.float64)
+        mask = np.asarray(uncovered, dtype=bool)
+        indices = np.argwhere(mask)
+        try:
+            from pyitu.atmosphere import diagnose_field_coverage
+        except ImportError:
+            diagnose_field_coverage = None
+
+        rows = []
+        for index in indices[:limit]:
+            key = tuple(int(x) for x in index)
+            la, lo, z = float(lat[key]), float(lon[key]), float(alt[key])
+            row = {"index": key, "latitude_deg": la, "longitude_deg": lo,
+                   "altitude_km": z}
+            if diagnose_field_coverage is not None:
+                candidates = []
+                for field in fields:
+                    try:
+                        result = diagnose_field_coverage(field, la, lo, z)
+                        sample = result["samples"][0]
+                        candidates.append(sample)
+                    except (ValueError, IndexError, KeyError, TypeError):
+                        continue
+                # Prefer a tile that horizontally contains the sample; among
+                # those, prefer the one with the fewest coverage failures.
+                if candidates:
+                    candidates.sort(key=lambda x: (
+                        not x.get("inside_horizontal_tile", False),
+                        len(x.get("reasons", ())),
+                    ))
+                    best = candidates[0]
+                    row["inside_horizontal_tile"] = best.get("inside_horizontal_tile")
+                    row["reasons"] = best.get("reasons", [])
+                    row["corners"] = best.get("corners", [])
+            rows.append(row)
+        if indices.shape[0] > limit:
+            rows.append({"additional_uncovered_sample_count": int(indices.shape[0] - limit)})
+        return rows
 
     def __call__(self, *, profile, context, geometry, **link_inputs) -> dict[str, Any]:
         try:
@@ -57,22 +113,68 @@ class PyITUAtmosphereRayProvider:
                 geometry, reference_radius_m=self.reference_radius_m,
                 atmosphere_top_km=self._requested_top_km,
                 segment_count=self.segment_count)
-            state = self.field.sample(fields, rays.latitude_deg, rays.longitude_deg,
-                                      rays.altitude_km_amsl)
         else:
             rays = build_spherical_atmospheric_rays(
                 geometry, reference_radius_m=self.reference_radius_m,
                 atmosphere_top_km=self.atmosphere_top_km,
                 segment_count=self.segment_count)
             top_km = self.atmosphere_top_km
-            state = sample_field(self.field, rays.latitude_deg, rays.longitude_deg,
+            fields = [self.field]
+
+        extension_report = None
+        if self.lower_boundary_extension_max_m is not None:
+            try:
+                from pyitu.atmosphere import extend_field_lower_boundary
+            except ImportError as exc:
+                raise StudyPlanError(
+                    "Near-surface extension requires pyitu >= 0.12.5; the strict sampler remains available"
+                ) from exc
+            valid_altitudes = np.asarray(rays.altitude_km_amsl)[rays.valid_segment_mask]
+            if valid_altitudes.size:
+                target_altitude = float(np.min(valid_altitudes))
+                extended_fields = []
+                per_field = []
+                for field in fields:
+                    extended, detail = extend_field_lower_boundary(
+                        field, target_altitude,
+                        max_extension_m=self.lower_boundary_extension_max_m)
+                    extended_fields.append(extended)
+                    per_field.append(detail)
+                fields = extended_fields
+                extension_report = {
+                    "target_minimum_ray_altitude_km_amsl": target_altitude,
+                    "max_extension_m": self.lower_boundary_extension_max_m,
+                    "method": "constant_temperature_constant_water_vapour_density_hydrostatic_pressure",
+                    "is_itu_r_p835_extrapolation": False,
+                    "tiles": per_field,
+                }
+            else:
+                extension_report = {"target_minimum_ray_altitude_km_amsl": None,
+                                    "max_extension_m": self.lower_boundary_extension_max_m,
+                                    "tiles": []}
+            self.extension_reports.append({"segment_count": self.segment_count,
+                                           **extension_report})
+
+        if self._is_manager:
+            state = self.field.sample(fields, rays.latitude_deg, rays.longitude_deg,
+                                      rays.altitude_km_amsl)
+        else:
+            state = sample_field(fields[0], rays.latitude_deg, rays.longitude_deg,
                                  rays.altitude_km_amsl)
         uncovered = rays.valid_segment_mask & ~np.asarray(state.valid, dtype=bool)
         if np.any(uncovered):
             count = int(np.count_nonzero(uncovered))
+            details = self._diagnose_uncovered_samples(
+                fields if self._is_manager else [self.field],
+                rays.latitude_deg, rays.longitude_deg, rays.altitude_km_amsl,
+                uncovered,
+            )
             raise StudyPlanError(
-                f"Atmospheric field does not cover {count} valid ray segment(s); "
-                "prepare a wider regional tile or check the atmosphere top/altitude domain")
+                f"Atmospheric field sampling failed for {count} valid ray segment(s). "
+                f"First uncovered samples: {details}. "
+                "Check horizontal tile coverage and the finite pressure, temperature "
+                "and water-vapour altitude ranges. The sampler intentionally does not extrapolate."
+            )
         mask = rays.valid_segment_mask & np.asarray(state.valid, dtype=bool)
         return {
             "pressure_dry_hpa": np.asarray(state.pressure_dry_hpa),
@@ -86,6 +188,7 @@ class PyITUAtmosphereRayProvider:
             "path_length_km": rays.path_length_km,
             "ray_segment_count": rays.segment_count,
             "atmosphere_top_km": top_km,
+            "near_surface_extension": extension_report,
         }
 
 
