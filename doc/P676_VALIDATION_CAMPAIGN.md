@@ -74,3 +74,24 @@ Use `--backend jax` only after the JAX backend and precision are configured in t
 The JSON report contains the full input configuration, configuration SHA-256, atmosphere metadata, geometry errors, path-by-path attenuation at every segment count, successive absolute/RMS differences, and per-path convergence flags. `engineering_checks_passed` covers geometry and numerical convergence only. `overall_status` remains `incomplete_independent_reference_not_run` until the separate matched-profile comparison has been completed and attached to the validation record.
 
 The campaign does not silently declare physical validation from convergence alone. The next meaningful validation step after a successful run is to prepare matched P.835 standard profiles and run the independent ITU-Rpy comparison at representative spectral and elevation cases.
+
+
+## Lower-boundary coverage and sensitivity
+
+The optional `lower_boundary_extension_max_m` configuration remains an
+engineering approximation, not an ITU-R P.835 extrapolation. Each
+`near_surface_extension` record now includes `sample_provenance`: the number
+and fraction of valid ray samples whose vertical interpolation used a
+synthetic lower-boundary level, plus the count of affected samples per ray.
+This is distinct from the tile-level `extended_columns` and
+`rejected_columns` inventories; those inventories are not evidence that a
+particular ray sample used an extended value.
+
+For a matched strict-versus-extended experiment, call
+`run_lower_boundary_sensitivity(config, source, station_id=..., frequency_ghz=...)`.
+It evaluates each selected ray independently at every configured segment
+count. A ray is compared only if both strict native coverage and the extended
+run complete. Strict failures are reported as unavailable rather than being
+replaced with an extrapolated result. The reported difference is
+`extended - strict` in dB. This isolates the boundary treatment while keeping
+the source, geometry, frequency, backend and quadrature resolutions matched.
