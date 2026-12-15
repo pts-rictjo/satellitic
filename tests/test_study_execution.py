@@ -1,0 +1,171 @@
+from dataclasses import dataclass
+
+import numpy as np
+import pytest
+
+from satellitic.analysis.study import (
+    PropagationOutput, RadioStudyRunner, StudyPlan, StudyPlanError, StudyResult,
+    make_pyitu_p676_batch_adapter,
+)
+
+
+@dataclass
+class Scenario:
+    name: str = "test-scenario"
+    source_path: object = None
+    links: tuple = ({"id": "ngso_fs", "type": "satellite_to_ground"},)
+
+
+@dataclass
+class Study:
+    name: str = "test-study"
+    source_path: object = None
+    raw: dict = None
+    execution_precision: str = "float64"
+
+    def __post_init__(self):
+        if self.raw is None:
+            self.raw = {"propagation": {}}
+
+
+def test_study_plan_resolves_pyitu_registry_and_link_profile():
+    pytest.importorskip("pyitu")
+    study = Study(raw={
+        "propagation": {
+            "profiles": {
+                "gas": {
+                    "model": "itu-r-p.676-13-annex-1",
+                    "mode": "deterministic",
+                    "backend": "numpy",
+                    "environmental_data": {"source": "p835_reference"},
+                }
+            },
+            "assignments": {"ngso_fs": "gas"},
+        }
+    })
+    adapter = lambda **kwargs: np.zeros_like(kwargs["elevation_deg"])
+    plan = StudyPlan.compile(Scenario(), study, propagation_adapters={"gas": adapter})
+    assert plan.link_profile_assignments == {"ngso_fs": "gas"}
+    assert plan.propagation_context.adapter_for("gas").profile.model == "itu-r-p.676-13-annex-1"
+    report = plan.preflight_report()
+    assert report["propagation"]["profiles"]["gas"]["adapter_available"] is True
+    assert report["propagation"]["profiles"]["gas"]["model_metadata"]["revision"] == "13"
+
+
+def test_plan_rejects_unknown_profile_reference():
+    study = Study(raw={"propagation": {"profiles": {}, "assignments": {"ngso_fs": "missing"}}})
+    with pytest.raises(StudyPlanError, match="unknown profile"):
+        StudyPlan.compile(Scenario(), study)
+
+
+def test_plan_fails_early_when_adapter_missing():
+    study = Study(raw={
+        "propagation": {
+            "profiles": {"gas": {"model": "itu-r-p.676-13-annex-1"}},
+            "assignments": {"ngso_fs": "gas"},
+        }
+    })
+    with pytest.raises(StudyPlanError, match="has no registered adapter"):
+        StudyPlan.compile(Scenario(), study)
+
+
+def test_link_level_profile_reference_and_structured_result():
+    profile = {"profiles": {"gas": {"model": "custom.gas", "mode": "deterministic"}}}
+    scenario = Scenario(links=({"id": "ngso_fs", "propagation_profile": "gas"},))
+    study = Study(raw={"propagation": profile})
+    fn = lambda profile, context, **kwargs: PropagationOutput(
+        attenuation_db=np.full_like(kwargs["elevation_deg"], 2.5),
+        model=profile.model, mode=profile.mode,
+    )
+    plan = StudyPlan.compile(scenario, study, propagation_adapters={"custom.gas": fn},
+                             model_registry=lambda _: (_ for _ in ()).throw(KeyError()))
+    adapter = plan.propagation_models_for_links()["ngso_fs"]
+    result = adapter(elevation_deg=np.array([10.0, 20.0]))
+    np.testing.assert_allclose(result.attenuation_db, [2.5, 2.5])
+
+
+def test_study_result_json_roundtrip(tmp_path):
+    result = StudyResult("complete", {"frames": 10}, {"precision": "float64"})
+    path = result.write_json(tmp_path / "result.json")
+    import json
+    data = json.loads(path.read_text())
+    assert data["analysis"]["frames"] == 10
+    assert data["manifest"]["precision"] == "float64"
+
+
+def test_radio_study_runner_compiles_before_execution():
+    study = Study(raw={"propagation": {"profiles": {}, "assignments": {}}})
+    runner = RadioStudyRunner(Scenario(), study)
+    assert runner.plan.scenario.name == "test-scenario"
+    assert runner.plan.preflight_report()["unassigned_links"] == ["ngso_fs"]
+
+
+def test_pyitu_p676_batch_adapter_numpy_path():
+    pytest.importorskip("pyitu")
+    from satellitic.analysis.study import PropagationProfile
+    profile = PropagationProfile("gas", "itu-r-p.676-13-annex-1", backend="numpy")
+    context = type("Context", (), {})()
+    provider = lambda **kwargs: {
+        "pressure_dry_hpa": np.full((2, 3, 2), 900.0),
+        "vapour_pressure_hpa": np.full((2, 3, 2), 5.0),
+        "temperature_k": np.full((2, 3, 2), 280.0),
+        "segment_length_km": np.full((2, 3, 2), 0.5),
+        "valid_segment_mask": np.ones((2, 3, 2), dtype=bool),
+    }
+    adapter = make_pyitu_p676_batch_adapter(provider)
+    result = adapter(profile=profile, context=context, frequency_hz=20e9,
+                     elevation_deg=np.full((2, 3), 30.0))
+    assert result.model == profile.model
+    assert result.mode == "deterministic"
+    assert np.asarray(result.attenuation_db).shape == (2, 3)
+    assert np.all(np.asarray(result.attenuation_db) > 0)
+    assert np.all(np.asarray(result.diagnostics["path_length_km"]) == 1.0)
+
+
+def test_pyitu_p676_batch_adapter_jax_path():
+    pytest.importorskip("jax")
+    pytest.importorskip("pyitu")
+    from satellitic.analysis.study import PropagationContext, PropagationProfile
+    profile = PropagationProfile("gas", "itu-r-p.676-13-annex-1", backend="jax")
+    context = PropagationContext({"gas": profile}, {}, precision="float64")
+    provider = lambda **kwargs: {
+        "pressure_dry_hpa": np.full((1, 2, 2), 900.0),
+        "vapour_pressure_hpa": np.full((1, 2, 2), 5.0),
+        "temperature_k": np.full((1, 2, 2), 280.0),
+        "segment_length_km": np.full((1, 2, 2), 0.5),
+        "valid_segment_mask": np.ones((1, 2, 2), dtype=bool),
+    }
+    adapter = make_pyitu_p676_batch_adapter(provider)
+    result = adapter(profile=profile, context=context, frequency_hz=20e9,
+                     elevation_deg=np.full((1, 2), 30.0))
+    assert np.asarray(result.attenuation_db).shape == (1, 2)
+    assert np.all(np.asarray(result.attenuation_db) > 0)
+
+
+def test_statistical_profile_is_described_but_not_misused_as_frame_fading():
+    study = Study(raw={
+        "propagation": {
+            "profiles": {"rain": {"model": "custom.p618", "mode": "statistical"}},
+            "assignments": {"ngso_fs": "rain"},
+        }
+    })
+    runner = RadioStudyRunner(Scenario(), study,
+                              propagation_adapters={"custom.p618": lambda **kwargs: 1.0},
+                              model_registry=lambda _: (_ for _ in ()).throw(KeyError()))
+    assert runner.plan.preflight_report()["execution_capabilities"]["statistical"] is False
+    with pytest.raises(StudyPlanError, match="statistical/stochastic study operators"):
+        runner.run()  # must fail before attempting trajectory I/O
+
+
+def test_auto_precision_is_resolved_after_trajectory_precision_is_known():
+    pytest.importorskip("pyitu")
+    from satellitic.analysis.study import PropagationContext, PropagationProfile
+    context = PropagationContext(
+        {"gas": PropagationProfile("gas", "custom.gas", backend="jax")},
+        {"gas": lambda **kwargs: 0.0}, precision="auto",
+    )
+    assert context.precision is None
+    assert context._jax_precision_pending is True
+    context.configure_precision("float64")
+    assert context.precision == "float64"
+    assert context._jax_precision_configured is True

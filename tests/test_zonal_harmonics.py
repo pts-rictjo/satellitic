@@ -117,7 +117,7 @@ def test_builder_and_build_params_carry_zonal_map_and_axis():
 
 
 def test_numpy_legacy_kernel_matches_jax_zonal_kernel():
-    from satellitic.simulation import accel_zonal_harmonics_np
+    from satellitic.external.simulation import accel_zonal_harmonics_np
 
     coefficients = [J2_EARTH, -2.5e-6, 1.6e-6]
     r, params = _gravity_case(coefficients, axis=(0.2, 0.3, 0.9327379053))
