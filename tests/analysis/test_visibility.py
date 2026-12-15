@@ -732,3 +732,55 @@ def test_radio_link_pipeline_requires_and_applies_explicit_propagation_adapter(t
     assert calls and calls[0]['frequency_hz'] == 10e9
     assert np.isfinite(result.received_power_dbw[0, 0, 0])
     assert result.diagnostics['read_global_indices'] == [0, 1]
+
+
+def test_compiled_radio_study_runner_binds_profile_and_returns_manifest(tmp_path):
+    from satellitic.analysis import RadioStudyRunner, PropagationOutput
+    _, scenario_data, study_data = _write_fixture(tmp_path, dtype=np.float64)
+    scenario_data['simulation']['trajectory'] = str(tmp_path / 'mini.trj')
+    scenario_data['stations']['TX']['transmitter'].update({'power_dbw': 30.0})
+    scenario_data['links'] = [{
+        'id': 'sat_to_rx0', 'type': 'satellite_to_ground', 'role': 'interference',
+        'transmitter_station_id': 'TX', 'receiver_station_id': 'RX0',
+        'ground_point_ids': ['G0'], 'propagation_profile': 'test_gas'
+    }]
+    scenario = AnalysisScenario.from_json(scenario_data)
+    study_data['schema_version'] = 2
+    scenario_data['protection_criteria'] = [
+        {'id': 'legacy_limit', 'type': 'interference_to_noise', 'threshold_db': -100.0, 'time_percentage': 0.0}
+    ]
+    study_data['protection'] = {'criteria': [
+        {'id': 'study_limit', 'type': 'interference_to_noise', 'threshold_db': 100.0, 'time_percentage': 100.0}
+    ]}
+    study_data['statistics'] = {'metrics': ['I/N'], 'percentiles': [90]}
+    study_data['propagation'] = {
+        'profiles': {'test_gas': {'model': 'custom.test-gas', 'mode': 'deterministic'}},
+        'assignments': {}
+    }
+    study = StudyRecipe.from_json(study_data)
+
+    def adapter(*, profile, context, **kwargs):
+        geometry = kwargs['geometry']
+        assert geometry.distance_m.shape == kwargs['elevation_deg'].shape
+        assert geometry.satellite_position_relative_m.shape[-1] == 3
+        assert geometry.ground_position_body_fixed_m.shape == (3,)
+        return PropagationOutput(
+            attenuation_db=np.full_like(kwargs['elevation_deg'], 3.0),
+            model=profile.model, mode=profile.mode, edition=profile.edition,
+            diagnostics={'test_adapter': True},
+        )
+
+    runner = RadioStudyRunner(
+        scenario, study, propagation_adapters={'test_gas': adapter},
+        model_registry=lambda _: (_ for _ in ()).throw(KeyError()),
+    )
+    preflight = runner.preflight_report()
+    assert preflight['study_plan']['link_propagation_assignments'] == {'sat_to_rx0': 'test_gas'}
+    assert preflight['study_plan']['protection_criteria_count'] == 1
+    result = runner.run()
+    assert result.status == 'radio_link_analysis_complete'
+    assert result.analysis['frames'] == 1
+    assert [x['id'] for x in result.analysis['protection_criteria']] == ['study_limit']
+    assert result.analysis['statistics']['requested_percentiles'] == [90]
+    assert 'is_db' not in result.analysis['statistics']
+    assert result.manifest['study_plan']['propagation']['profiles']['test_gas']['model'] == 'custom.test-gas'
