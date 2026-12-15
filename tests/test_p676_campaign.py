@@ -120,7 +120,22 @@ def test_campaign_runner_writes_a_machine_readable_report(tmp_path):
     extension_runs = report["cases"][0]["near_surface_extension"]
     assert [x["segment_count"] for x in extension_runs] == [8, 16]
     assert all(x["tiles"][0]["already_covered_column_count"] > 0 for x in extension_runs)
+    provenance = extension_runs[-1]["sample_provenance"]
+    assert provenance["valid_ray_sample_count"] > 0
+    assert provenance["extension_dependent_sample_count"] >= 0
+    assert len(provenance["extension_dependent_samples_by_ray"]) == 4
     assert report["summary"]["overall_status"] == "incomplete_independent_reference_not_run"
+
+    from satellitic.analysis import run_lower_boundary_sensitivity
+    sensitivity = run_lower_boundary_sensitivity(
+        cfg, SyntheticSource(), station_id="equator", frequency_ghz=10.0,
+        rays=((0.0, 30.0),), backend="numpy",
+    )
+    modes = sensitivity["rays"][0]["modes"]
+    assert modes["strict_native_coverage"]["status"] == "completed"
+    assert modes["extended_boundary"]["status"] == "completed"
+    assert modes["comparison"]["status"] == "compared"
+    assert modes["comparison"]["max_abs_difference_db"] == pytest.approx(0.0, abs=1e-10)
 
 
 def test_standard_profile_reference_suite_builds_representative_p835_cases(monkeypatch):
@@ -134,3 +149,44 @@ def test_standard_profile_reference_suite_builds_representative_p835_cases(monke
     assert report["profile"] == "ITU-R P.835-7 Annex 1 global standard atmosphere"
     assert len(report["cases"]) == 6
     assert report["all_passed"] is True
+
+
+def test_lower_boundary_sensitivity_identifies_strict_gap_and_extended_samples():
+    pytest.importorskip("pyitu")
+    from pyitu.atmosphere import AtmosphereMetadata, AtmosphericField
+    from satellitic.analysis import run_lower_boundary_sensitivity
+
+    class LowBoundarySource:
+        def metadata(self):
+            return AtmosphereMetadata("low-boundary-test", "test profile", "test", None,
+                                      latitude_resolution_deg=0.25,
+                                      longitude_resolution_deg=0.25)
+
+        def load_region(self, latitude_bounds, longitude_bounds, *, margin_deg=0.25):
+            lat = np.array([-0.25, 0.25])
+            lon = np.array([-0.25, 0.25])
+            levels = np.array([0.02, 20.0, 40.0, 60.0, 80.0])
+            shape = (2, 2, levels.size)
+            z = np.broadcast_to(levels, shape).copy()
+            p = np.broadcast_to([1010.0, 55.0, 1.0, 0.01, 0.0001], shape).copy()
+            t = np.broadcast_to([288.0, 216.7, 250.0, 220.0, 190.0], shape).copy()
+            rho = np.broadcast_to([7.5, 0.8, 0.02, 0.0001, 0.0], shape).copy()
+            return AtmosphericField(lat, lon, z, p, t, rho, self.metadata())
+
+    cfg = P676CampaignConfig(
+        name="lower-boundary-sensitivity-test", atmosphere_top_km=80.0,
+        azimuths_deg=(0.0,), elevations_deg=(90.0,), frequencies_ghz=(60.0,),
+        segment_counts=(16, 2048), lower_boundary_extension_max_m=25.0,
+        stations=(CampaignStation("test", 0.0, 0.0),),
+    )
+    result = run_lower_boundary_sensitivity(
+        cfg, LowBoundarySource(), station_id="test", frequency_ghz=60.0,
+        rays=((0.0, 90.0),),
+    )
+    modes = result["rays"][0]["modes"]
+    assert modes["strict_native_coverage"]["status"] == "not_available"
+    assert modes["extended_boundary"]["status"] == "completed"
+    provenance = modes["extended_boundary"]["sample_provenance_by_segment_count"]
+    assert provenance[0]["extension_dependent_sample_count"] == 0
+    assert provenance[1]["extension_dependent_sample_count"] == 1
+    assert modes["comparison"]["status"] == "not_comparable"
