@@ -30,3 +30,9 @@ pipeline (0.2.8)** for the input schema, API and physical scope/limitations.
 The current geometry and atmospheric limitations are listed in the analysis
 README. This is a connected first slice, not yet the complete end-to-end
 regulatory study engine.
+
+
+The compiled study execution layer added in 0.3.0 is documented in
+[`STUDY_EXECUTION_0.3.0.md`](STUDY_EXECUTION_0.3.0.md). Atmospheric ray geometry
+and the concrete pyitu P.676-13 bridge added in 0.3.1 are documented in
+[`ATMOSPHERIC_RAY_INTEGRATION_0.3.1.md`](ATMOSPHERIC_RAY_INTEGRATION_0.3.1.md).
