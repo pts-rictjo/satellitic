@@ -11,7 +11,7 @@ except (ImportError, OSError):
     _jax = None
 
 name = "satellitic"
-__version__ = "0.2.1"
+__version__ = "0.3.3"
 
 from .ephemeris import (
     SolarSystemDefinition,
