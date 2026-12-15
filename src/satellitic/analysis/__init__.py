@@ -16,7 +16,8 @@ from .convergence import P676ConvergenceResult, run_p676_segment_convergence, be
 from .p676_campaign import (CampaignStation, P676CampaignConfig, build_campaign_geometry,
                             analytic_spherical_shell_path_km, run_p676_clear_sky_campaign,
                             run_homogeneous_azimuth_invariance_check, compare_standard_profile_with_itur,
-                            run_p835_standard_profile_reference_suite)
+                            run_p835_standard_profile_reference_suite,
+                            run_lower_boundary_sensitivity)
 from .avoidance import (AvoidanceError, AngularAvoidanceResult, angular_avoidance_keep_mask, combine_eligibility_mask)
 from .radio import (
     RadioError, LinkGeometry, enu_basis, ecef_los_to_az_el,
@@ -43,7 +44,7 @@ __all__ = [
     'CampaignStation', 'P676CampaignConfig', 'build_campaign_geometry',
     'analytic_spherical_shell_path_km', 'run_p676_clear_sky_campaign',
     'run_homogeneous_azimuth_invariance_check', 'compare_standard_profile_with_itur',
-    'run_p835_standard_profile_reference_suite',
+    'run_p835_standard_profile_reference_suite', 'run_lower_boundary_sensitivity',
     'AvoidanceError', 'AngularAvoidanceResult', 'angular_avoidance_keep_mask', 'combine_eligibility_mask',
     'RadioError', 'LinkGeometry', 'enu_basis', 'ecef_los_to_az_el',
     'antenna_gain_dbi', 'spectral_overlap_hz', 'free_space_path_loss_db',

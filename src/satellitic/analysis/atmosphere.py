@@ -122,6 +122,7 @@ class PyITUAtmosphereRayProvider:
             fields = [self.field]
 
         extension_report = None
+        diagnostic_fields = fields
         if self.lower_boundary_extension_max_m is not None:
             try:
                 from pyitu.atmosphere import extend_field_lower_boundary
@@ -141,6 +142,7 @@ class PyITUAtmosphereRayProvider:
                     extended_fields.append(extended)
                     per_field.append(detail)
                 fields = extended_fields
+                diagnostic_fields = fields
                 extension_report = {
                     "target_minimum_ray_altitude_km_amsl": target_altitude,
                     "max_extension_m": self.lower_boundary_extension_max_m,
@@ -165,7 +167,7 @@ class PyITUAtmosphereRayProvider:
         if np.any(uncovered):
             count = int(np.count_nonzero(uncovered))
             details = self._diagnose_uncovered_samples(
-                fields if self._is_manager else [self.field],
+                diagnostic_fields,
                 rays.latitude_deg, rays.longitude_deg, rays.altitude_km_amsl,
                 uncovered,
             )
@@ -176,6 +178,34 @@ class PyITUAtmosphereRayProvider:
                 "and water-vapour altitude ranges. The sampler intentionally does not extrapolate."
             )
         mask = rays.valid_segment_mask & np.asarray(state.valid, dtype=bool)
+        extension_used = getattr(state, "lower_boundary_extension_used", None)
+        if extension_report is not None and extension_used is not None:
+            used = np.asarray(extension_used, dtype=bool) & mask
+            per_ray = np.count_nonzero(used, axis=-1)
+            extension_report["sample_provenance"] = {
+                "valid_ray_sample_count": int(np.count_nonzero(mask)),
+                "extension_dependent_sample_count": int(np.count_nonzero(used)),
+                "extension_dependent_sample_fraction": (
+                    float(np.count_nonzero(used) / np.count_nonzero(mask))
+                    if np.count_nonzero(mask) else 0.0),
+                "extension_dependent_samples_by_ray": per_ray.astype(int).ravel().tolist(),
+                "extension_dependent_ray_count": int(np.count_nonzero(per_ray)),
+                "ray_count": int(per_ray.size),
+                "definition": (
+                    "A valid sample is extension-dependent when at least one "
+                    "positive-weight horizontal interpolation corner uses the "
+                    "synthetic lower-boundary level for vertical interpolation."
+                ),
+            }
+            if self.extension_reports:
+                self.extension_reports[-1]["sample_provenance"] = extension_report["sample_provenance"]
+        elif extension_report is not None:
+            extension_report["sample_provenance"] = {
+                "status": "unavailable",
+                "reason": "AtmosphericState did not expose lower-boundary provenance",
+            }
+            if self.extension_reports:
+                self.extension_reports[-1]["sample_provenance"] = extension_report["sample_provenance"]
         return {
             "pressure_dry_hpa": np.asarray(state.pressure_dry_hpa),
             "vapour_pressure_hpa": np.asarray(state.water_vapour_pressure_hpa),
@@ -330,15 +360,20 @@ class AtmosphereRegionManager:
         outputs = {k: np.full(shape, np.nan, dtype=np.float64)
                    for k in ("pressure_total_hpa", "temperature_k", "water_vapour_density_g_m3")}
         valid = np.zeros(shape, dtype=bool)
+        extension_used = np.zeros(shape, dtype=bool)
         for field in fields:
             state = sample_field(field, lat, lon, alt)
-            take = np.asarray(state.valid, dtype=bool) & ~valid
+            state_valid = np.asarray(state.valid, dtype=bool)
+            take = state_valid & ~valid
             for key in outputs:
                 outputs[key][take] = np.asarray(getattr(state, key))[take]
-            valid |= np.asarray(state.valid, dtype=bool)
+            provenance = getattr(state, "lower_boundary_extension_used", None)
+            if provenance is not None:
+                extension_used[take] = np.asarray(provenance, dtype=bool)[take]
+            valid |= state_valid
         p = outputs["pressure_total_hpa"]
         t = outputs["temperature_k"]
         rho = outputs["water_vapour_density_g_m3"]
         e = rho * t / 216.7
         valid &= np.isfinite(p) & np.isfinite(t) & np.isfinite(rho) & (p >= e) & (rho >= 0)
-        return AtmosphericState(p, t, rho, alt, e, p - e, valid)
+        return AtmosphericState(p, t, rho, alt, e, p - e, valid, extension_used)

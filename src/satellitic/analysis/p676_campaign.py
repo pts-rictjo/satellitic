@@ -6,7 +6,7 @@ does not model an operational satellite constellation.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping
 import hashlib
@@ -311,6 +311,110 @@ def run_p676_clear_sky_campaign(config: P676CampaignConfig, atmosphere_source, *
         path.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
         report["output_path"] = str(path)
     return report
+
+
+
+def run_lower_boundary_sensitivity(
+    config: P676CampaignConfig, atmosphere_source, *,
+    station_id: str, frequency_ghz: float,
+    rays: tuple[tuple[float, float], ...] = ((0.0, 5.0), (0.0, 90.0)),
+    backend: str = "numpy",
+) -> dict[str, Any]:
+    """Compare strict native coverage with the configured lower-boundary bridge.
+
+    Each (azimuth, elevation) ray is run independently so a strict-coverage
+    failure on one ray cannot hide rays that are fully covered natively.
+    Both modes use identical geometry, segment counts, atmosphere source and
+    propagation backend. This is a sensitivity diagnostic, not an ITU-R
+    prescribed extrapolation or an independent physical reference.
+    """
+    config.validate()
+    if config.lower_boundary_extension_max_m is None:
+        raise ValueError("lower_boundary_extension_max_m must be configured for a strict-versus-extended comparison")
+    stations = [station for station in config.stations if station.id == station_id]
+    if len(stations) != 1:
+        raise ValueError(f"unknown station_id {station_id!r}")
+    if not math.isfinite(frequency_ghz) or frequency_ghz <= 0:
+        raise ValueError("frequency_ghz must be finite and positive")
+    if frequency_ghz not in config.frequencies_ghz:
+        raise ValueError("frequency_ghz must be included in config.frequencies_ghz")
+    if not rays:
+        raise ValueError("at least one (azimuth_deg, elevation_deg) ray is required")
+    station = stations[0]
+    rows = []
+    for azimuth, elevation in rays:
+        azimuth, elevation = float(azimuth), float(elevation)
+        if not math.isfinite(azimuth) or not math.isfinite(elevation) or not 0 <= elevation <= 90:
+            raise ValueError("each ray must have finite azimuth and elevation in [0, 90]")
+        ray_config = replace(config, azimuths_deg=(azimuth,), elevations_deg=(elevation,),
+                             frequencies_ghz=(float(frequency_ghz),), stations=(station,))
+        geometry = build_campaign_geometry(station, ray_config)
+        row = {"azimuth_deg": azimuth, "elevation_deg": elevation,
+               "segment_counts": list(config.segment_counts)}
+        modes = {}
+        for mode, extension_limit in (
+            ("strict_native_coverage", None),
+            ("extended_boundary", config.lower_boundary_extension_max_m),
+        ):
+            manager = AtmosphereRegionManager(atmosphere_source)
+            provider = PyITUAtmosphereRayProvider(
+                manager, reference_radius_m=config.reference_radius_m,
+                atmosphere_top_km=config.atmosphere_top_km,
+                segment_count=config.segment_counts[0],
+                lower_boundary_extension_max_m=extension_limit,
+            )
+            try:
+                result = run_p676_segment_convergence(
+                    geometry, provider, frequency_hz=frequency_ghz * 1e9,
+                    segment_counts=config.segment_counts,
+                    tolerance_db=config.absolute_tolerance_db, backend=backend,
+                )
+                modes[mode] = {
+                    "status": "completed",
+                    "attenuation_db_by_segment_count": [
+                        float(np.asarray(value).ravel()[0]) for value in result.attenuation_db
+                    ],
+                    "max_abs_delta_db_by_pair": list(result.max_abs_delta_db),
+                    "converged": bool(result.converged),
+                }
+                if provider.extension_reports:
+                    modes[mode]["sample_provenance_by_segment_count"] = [
+                        item.get("sample_provenance") for item in provider.extension_reports
+                    ]
+            except StudyPlanError as exc:
+                modes[mode] = {"status": "not_available", "reason": str(exc)}
+        strict = modes["strict_native_coverage"]
+        extended = modes["extended_boundary"]
+        if strict.get("status") == "completed" and extended.get("status") == "completed":
+            strict_values = np.asarray(strict["attenuation_db_by_segment_count"])
+            extended_values = np.asarray(extended["attenuation_db_by_segment_count"])
+            modes["comparison"] = {
+                "status": "compared",
+                "extended_minus_strict_db_by_segment_count": (
+                    extended_values - strict_values).tolist(),
+                "max_abs_difference_db": float(np.max(np.abs(extended_values - strict_values))),
+            }
+        else:
+            modes["comparison"] = {
+                "status": "not_comparable",
+                "reason": "Both modes must complete; strict-mode failures identify rays without full native coverage.",
+            }
+        row["modes"] = modes
+        rows.append(row)
+    return {
+        "schema": "satellitic.p676-lower-boundary-sensitivity.v1",
+        "station_id": station_id,
+        "frequency_ghz": float(frequency_ghz),
+        "segment_counts": list(config.segment_counts),
+        "lower_boundary_extension_max_m": config.lower_boundary_extension_max_m,
+        "backend": backend,
+        "rays": rows,
+        "interpretation": (
+            "Strict-versus-extended differences are reported only where both runs "
+            "complete. A strict failure means at least one requested sample lacks "
+            "native coverage; it is not replaced by a fabricated attenuation value."
+        ),
+    }
 
 
 def run_homogeneous_azimuth_invariance_check(field, station: CampaignStation, *,
