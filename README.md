@@ -211,3 +211,31 @@ if strict kernel-pinned reproducibility is required.
 
 A reproducible, scenario-driven validation harness is available outside the operational study runner. It checks spherical atmospheric ray geometry, segment-count convergence, homogeneous-field azimuth invariance, and (optionally) matched P.835-7 / ITU-Rpy reference cases. See [`docs/P676_VALIDATION_CAMPAIGN.md`](docs/P676_VALIDATION_CAMPAIGN.md) and the runnable example in `examples/validation/`. The campaign consumes the separate `pyitu` package and P.835-7 Annex 3 atmosphere maps when running the spatial ERA5 matrix.
 
+## Boundary altitude tolerance error
+```
+P835AnnualPathdir=/mnt/--PATH--/data/P835/Annual
+satelliticdir=/home/--PATH--/satellitic
+
+$ python ${satelliticdir}/examples/validation/run_p676_clear_sky_campaign.py   --satellitic-dir ${satelliticdir}   --config /tmp/p676_60ghz_extended.json   --atmosphere-dir ${P835AnnualPathdir}   --period annual   --output results/p676-60ghz-extended.json   --backend numpy
+```
+if above fails extend as below:
+```
+$ python - <<'PY'
+import json
+
+path = "/tmp/p676_60ghz_extended.json"
+with open(path) as f:
+    config = json.load(f)
+
+config["lower_boundary_extension_max_m"] = 25.0
+
+with open(path, "w") as f:
+    json.dump(config, f, indent=2)
+
+print("Maximum lower-boundary extension:", config["lower_boundary_extension_max_m"], "m")
+PY
+```
+and rerun
+```
+$ python ${satelliticdir}/examples/validation/run_p676_clear_sky_campaign.py   --config /tmp/p676_60ghz_extended.json   --atmosphere-dir ${P835AnnualPathdir}   --period annual   --output results/p676-60ghz-extended.json   --backend numpy
+```
