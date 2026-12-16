@@ -16,20 +16,24 @@ class P676ConvergenceResult:
     attenuation_db: tuple[np.ndarray, ...]
     max_abs_delta_db: tuple[float, ...]
     rms_delta_db: tuple[float, ...]
+    max_relative_delta: tuple[float, ...]
     tolerance_db: float
+    relative_tolerance: float
     converged: bool
 
 
 def run_p676_segment_convergence(geometry, provider, *, frequency_hz: float,
                                  segment_counts=(16, 32, 64, 128),
                                  tolerance_db: float = 0.01,
+                                 relative_tolerance: float = 0.001,
                                  backend: str = "numpy") -> P676ConvergenceResult:
     """Evaluate P.676 attenuation over increasing ray-segment counts.
 
     Differences are measured between each result and the immediately finer
-    discretisation. ``converged`` requires the final pair to satisfy the
-    requested maximum absolute difference. This is a numerical quadrature
-    diagnostic, not validation against an independent ITU implementation.
+    discretisation. ``converged`` requires the final pair to satisfy both the
+    requested maximum absolute and relative differences. Relative differences
+    use max(abs(finer value), 1e-6) as denominator. This is a numerical
+    quadrature diagnostic, not validation against an independent ITU implementation.
     """
     counts = tuple(int(x) for x in segment_counts)
     if len(counts) < 2 or any(x < 2 for x in counts) or tuple(sorted(set(counts))) != counts:
@@ -38,6 +42,8 @@ def run_p676_segment_convergence(geometry, provider, *, frequency_hz: float,
         raise ValueError("frequency_hz must be finite and positive")
     if not np.isfinite(tolerance_db) or tolerance_db <= 0:
         raise ValueError("tolerance_db must be finite and positive")
+    if not np.isfinite(relative_tolerance) or relative_tolerance <= 0:
+        raise ValueError("relative_tolerance must be finite and positive")
     if not hasattr(provider, "with_segment_count"):
         raise TypeError("provider must implement with_segment_count(segment_count)")
     outputs = []
@@ -52,16 +58,21 @@ def run_p676_segment_convergence(geometry, provider, *, frequency_hz: float,
         if np.any(~np.isfinite(values)):
             raise StudyPlanError(f"P.676 convergence run at {count} segments produced non-finite attenuation")
         outputs.append(values)
-    max_delta, rms_delta = [], []
+    max_delta, rms_delta, max_relative = [], [], []
     for coarse, fine in zip(outputs[:-1], outputs[1:]):
         delta = fine - coarse
-        max_delta.append(float(np.max(np.abs(delta))) if delta.size else 0.0)
+        absolute = np.abs(delta)
+        relative = absolute / np.maximum(np.abs(fine), 1e-6)
+        max_delta.append(float(np.max(absolute)) if absolute.size else 0.0)
         rms_delta.append(float(np.sqrt(np.mean(delta * delta))) if delta.size else 0.0)
+        max_relative.append(float(np.max(relative)) if relative.size else 0.0)
     return P676ConvergenceResult(
         frequency_hz=float(frequency_hz), segment_counts=counts,
         attenuation_db=tuple(outputs), max_abs_delta_db=tuple(max_delta),
-        rms_delta_db=tuple(rms_delta), tolerance_db=float(tolerance_db),
-        converged=bool(max_delta[-1] <= tolerance_db))
+        rms_delta_db=tuple(rms_delta), max_relative_delta=tuple(max_relative),
+        tolerance_db=float(tolerance_db), relative_tolerance=float(relative_tolerance),
+        converged=bool(max_delta[-1] <= tolerance_db and
+                       max_relative[-1] <= relative_tolerance))
 
 
 def benchmark_p676_backends(geometry, provider, *, frequency_hz: float,

@@ -82,8 +82,7 @@ class PropagationAdapter:
     function: Callable[..., Any]
     context: Any = field(default=None, repr=False, compare=False)
 
-    def __call__(self, **link_inputs):
-        result = self.function(profile=self.profile, context=self.context, **link_inputs)
+    def _normalise_result(self, result):
         if isinstance(result, PropagationOutput):
             if result.model != self.profile.model:
                 raise StudyPlanError(
@@ -107,6 +106,40 @@ class PropagationAdapter:
             edition=self.profile.edition,
         )
 
+    def __call__(self, **link_inputs):
+        return self._normalise_result(
+            self.function(profile=self.profile, context=self.context, **link_inputs)
+        )
+
+    def evaluate_spectrum(self, frequencies_hz, **link_inputs):
+        """Evaluate several spectral components, batching where supported.
+
+        Adapters with ``evaluate_spectrum`` can reuse sampled atmospheric rays
+        across frequencies. Other adapters are called once per frequency, so
+        legacy scalar callables retain their established contract.
+        """
+        import numpy as np
+        frequencies = np.asarray(frequencies_hz, dtype=np.float64)
+        if frequencies.ndim != 1 or frequencies.size == 0 or np.any(~np.isfinite(frequencies)) or np.any(frequencies <= 0):
+            raise StudyPlanError("spectral frequencies must be a non-empty positive finite vector")
+        method = getattr(self.function, "evaluate_spectrum", None)
+        if not callable(method):
+            return [self(frequency_hz=float(f), **link_inputs) for f in frequencies]
+        raw = method(profile=self.profile, context=self.context,
+                     frequency_hz=frequencies, **link_inputs)
+        normalised = self._normalise_result(raw)
+        values = np.asarray(normalised.attenuation_db, dtype=np.float64)
+        if values.ndim < 1 or values.shape[0] != frequencies.size:
+            raise StudyPlanError(
+                f"Spectral propagation adapter returned shape {values.shape}; "
+                f"expected a leading frequency axis of length {frequencies.size}"
+            )
+        return [PropagationOutput(
+            attenuation_db=values[i], model=normalised.model, mode=normalised.mode,
+            edition=normalised.edition, components_db=normalised.components_db,
+            diagnostics={**dict(normalised.diagnostics), "frequency_hz": float(frequencies[i])},
+        ) for i in range(frequencies.size)]
+
 
 class PyITUP676BatchAdapter:
     """Bridge pyitu's batched P.676 path integrator to a study profile.
@@ -129,6 +162,7 @@ class PyITUP676BatchAdapter:
 
     def __call__(self, *, profile: PropagationProfile, context: PropagationContext,
                  frequency_hz, **link_inputs):
+        import numpy as np
         if profile.model != "itu-r-p.676-13-annex-1":
             raise StudyPlanError("PyITUP676BatchAdapter requires model='itu-r-p.676-13-annex-1'")
         if profile.edition not in (None, "13"):
@@ -138,11 +172,28 @@ class PyITUP676BatchAdapter:
         rays = self.ray_provider(profile=profile, context=context, **link_inputs)
         if not isinstance(rays, Mapping):
             raise StudyPlanError("P.676 ray_provider must return a mapping of atmospheric segment arrays")
+        rays = dict(rays)
         required = ("pressure_dry_hpa", "vapour_pressure_hpa", "temperature_k", "segment_length_km")
         missing = [key for key in required if key not in rays]
         if missing:
             raise StudyPlanError(f"P.676 ray_provider omitted required arrays: {missing}")
-        frequency_ghz = float(frequency_hz) / 1e9
+        frequency_hz = np.asarray(frequency_hz, dtype=np.float64)
+        if frequency_hz.ndim > 1 or frequency_hz.size == 0 or np.any(~np.isfinite(frequency_hz)) or np.any(frequency_hz <= 0):
+            raise StudyPlanError("P.676 frequency_hz must be a positive scalar or one-dimensional vector")
+        spectral = frequency_hz.ndim == 1
+        frequency_ghz = frequency_hz / 1e9
+        if spectral:
+            # Atmospheric ray geometry is independent of frequency. Add a
+            # leading frequency axis and reuse the same sampled ray states.
+            if np.asarray(rays["pressure_dry_hpa"]).ndim != 3:
+                raise StudyPlanError("Spectral P.676 batching expects ray arrays shaped (time, satellite, segment)")
+            target_shape = (frequency_hz.size,) + np.asarray(rays["pressure_dry_hpa"]).shape
+            for key in required:
+                rays[key] = np.broadcast_to(np.asarray(rays[key])[None, ...], target_shape)
+            if rays.get("valid_segment_mask") is not None:
+                rays["valid_segment_mask"] = np.broadcast_to(
+                    np.asarray(rays["valid_segment_mask"], dtype=bool)[None, ...], target_shape)
+            frequency_ghz = frequency_ghz[:, None, None]
         if profile.backend == "jax":
             try:
                 import jax.numpy as jnp
@@ -181,6 +232,12 @@ class PyITUP676BatchAdapter:
                          "ray_segment_count": rays.get("ray_segment_count"),
                          "atmosphere_top_km": rays.get("atmosphere_top_km")},
         )
+
+
+    def evaluate_spectrum(self, *, profile: PropagationProfile, context: PropagationContext,
+                          frequency_hz, **link_inputs):
+        """Vector-frequency P.676 evaluation with one atmospheric ray-provider call."""
+        return self(profile=profile, context=context, frequency_hz=frequency_hz, **link_inputs)
 
 
 def make_pyitu_p676_batch_adapter(ray_provider: Callable[..., Mapping[str, Any]]):

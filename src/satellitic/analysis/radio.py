@@ -113,39 +113,114 @@ def antenna_gain_dbi(pattern: dict[str, Any] | None, azimuth_deg, elevation_deg)
     return ((1-fy)*((1-fx)*gext[i,j] + fx*gext[i,j+1]) + fy*((1-fx)*gext[i+1,j] + fx*gext[i+1,j+1]))
 
 
-def spectral_overlap_hz(tx: dict, rx: dict) -> float:
-    """Integrate piecewise-constant TX PSD through the RX filter mask.
+def _validated_spectral_mask(mask, *, kind: str) -> list[dict[str, float]]:
+    """Validate a piecewise-constant spectral mask and reject overlapping bins."""
+    if not isinstance(mask, (list, tuple)) or not mask:
+        raise RadioError(f"{kind} must be a non-empty sequence of bins")
+    bins = []
+    for i, item in enumerate(mask):
+        if not isinstance(item, dict):
+            raise RadioError(f"{kind}[{i}] must be an object")
+        try:
+            offset = float(item['offset_hz'])
+            width = float(item['bin_width_hz'])
+            level_key = 'psd_dbw_per_hz' if kind == 'emission_mask' else 'gain_db'
+            level = float(item[level_key]) if level_key in item else (0.0 if kind == 'filter_mask' else float('nan'))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RadioError(f"{kind}[{i}] requires numeric offset_hz, bin_width_hz and {level_key}") from exc
+        if not np.all(np.isfinite([offset, width, level])) or width <= 0:
+            raise RadioError(f"{kind}[{i}] contains non-finite values or non-positive bin_width_hz")
+        bins.append({'offset_hz': offset, 'bin_width_hz': width, level_key: level})
+    bins.sort(key=lambda b: b['offset_hz'] - b['bin_width_hz']/2)
+    for left, right in zip(bins, bins[1:]):
+        left_end = left['offset_hz'] + left['bin_width_hz']/2
+        right_start = right['offset_hz'] - right['bin_width_hz']/2
+        if right_start < left_end - max(1e-6, abs(left_end)*1e-12):
+            raise RadioError(f"{kind} bins must not overlap; overlapping bins would double-count spectral power")
+    return bins
 
-    With both masks, the return value is integrated received spectral power
-    in watts for the supplied TX PSD. Without either mask, it is rectangular
-    occupied-band overlap in Hz. Supplying only one mask is an error: silently
-    ignoring a configured emission or receive mask would be unsafe.
 
-    TX `emission_mask` entries: {offset_hz, psd_dbw_per_hz}; RX
-    `filter_mask` entries: {offset_hz, gain_db}. Offsets define bin centres;
-    optional `bin_width_hz` defines each bin width. Without masks, use
-    rectangular occupied bandwidth and unity receive filter.
+def spectral_coupling_bins(tx: dict, rx: dict, *, quadrature_order: int = 3) -> tuple[dict[str, float], ...]:
+    """Return frequency-resolved TX/RX spectral-overlap components.
+
+    Each returned component contains ``center_frequency_hz`` and either
+    ``integrated_power_w`` (mask case: absolute TX PSD integrated over the
+    overlap and RX filter gain) or ``power_fraction`` (rectangular case: the
+    fraction of total conducted TX power inside the receiver bandwidth).
+
+    TX mask PSD values are absolute conducted dBW/Hz, not a normalized shape.
+    RX mask gains are linear power gains expressed in dB. Mask bins are
+    piecewise constant and must not overlap within either mask. Each overlap
+    interval is integrated with Gauss-Legendre frequency quadrature; the
+    default three-point rule resolves frequency-dependent propagation within
+    a mask bin better than a single centre-frequency sample.
     """
-    ft = float(tx["frequency_hz"]); fr = float(rx["frequency_hz"])
-    bt = float(tx.get("bandwidth_hz", 0.0)); br = float(rx.get("bandwidth_hz", 0.0))
-    if min(ft, fr) <= 0 or min(bt, br) < 0:
-        raise RadioError("Frequencies must be positive and bandwidths non-negative")
-    has_tx_mask = "emission_mask" in tx
-    has_rx_mask = "filter_mask" in rx
+    try:
+        ft = float(tx['frequency_hz']); fr = float(rx['frequency_hz'])
+        bt = float(tx.get('bandwidth_hz', 0.0)); br = float(rx.get('bandwidth_hz', 0.0))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RadioError("TX/RX frequency_hz and bandwidth_hz must be numeric") from exc
+    if isinstance(quadrature_order, bool) or not isinstance(quadrature_order, (int, np.integer)) or not 1 <= int(quadrature_order) <= 16:
+        raise RadioError("quadrature_order must be an integer in [1, 16]")
+    if not np.all(np.isfinite([ft, fr])) or min(ft, fr) <= 0:
+        raise RadioError("TX/RX frequencies must be finite and positive")
+    has_tx_mask = 'emission_mask' in tx
+    has_rx_mask = 'filter_mask' in rx
     if has_tx_mask != has_rx_mask:
         raise RadioError("emission_mask and filter_mask must be supplied together")
     if not has_tx_mask:
-        return max(0.0, min(ft+bt/2, fr+br/2)-max(ft-bt/2, fr-br/2))
-    tm, rm = tx["emission_mask"], rx["filter_mask"]
-    total = 0.0
-    for t in tm:
-        tw = float(t["bin_width_hz"]); tc = ft + float(t["offset_hz"])
-        for r in rm:
-            rw = float(r["bin_width_hz"]); rc = fr + float(r["offset_hz"])
-            overlap = max(0.0, min(tc+tw/2, rc+rw/2)-max(tc-tw/2, rc-rw/2))
-            if overlap:
-                total += overlap * float(db_to_linear(t["psd_dbw_per_hz"])) * float(db_to_linear(r.get("gain_db", 0.0)))
-    return total
+        if not np.all(np.isfinite([bt, br])) or min(bt, br) <= 0:
+            raise RadioError("TX/RX bandwidths must be finite and positive")
+        low = max(ft-bt/2, fr-br/2)
+        high = min(ft+bt/2, fr+br/2)
+        if high <= low:
+            return ()
+        overlap = high-low
+        return ({'center_frequency_hz': (low+high)/2,
+                 'power_fraction': overlap/bt},)
+
+    tx_bins = _validated_spectral_mask(tx['emission_mask'], kind='emission_mask')
+    rx_bins = _validated_spectral_mask(rx['filter_mask'], kind='filter_mask')
+    result = []
+    for tbin in tx_bins:
+        tcenter = ft + tbin['offset_hz']
+        tlo = tcenter - tbin['bin_width_hz']/2
+        thi = tcenter + tbin['bin_width_hz']/2
+        psd_w_hz = float(db_to_linear(tbin['psd_dbw_per_hz']))
+        for rbin in rx_bins:
+            rcenter = fr + rbin['offset_hz']
+            rlo = rcenter - rbin['bin_width_hz']/2
+            rhi = rcenter + rbin['bin_width_hz']/2
+            low, high = max(tlo, rlo), min(thi, rhi)
+            if high <= low:
+                continue
+            center = (low+high)/2
+            half_width = (high-low)/2
+            if low <= 0:
+                raise RadioError("Spectral mask overlap extends to a non-positive absolute frequency")
+            rx_gain = float(db_to_linear(rbin['gain_db']))
+            nodes, weights = np.polynomial.legendre.leggauss(int(quadrature_order))
+            for node, weight in zip(nodes, weights):
+                result.append({
+                    'center_frequency_hz': center + half_width*float(node),
+                    'integrated_power_w': half_width*float(weight)*psd_w_hz*rx_gain,
+                })
+    return tuple(result)
+
+
+def spectral_overlap_hz(tx: dict, rx: dict) -> float:
+    """Return rectangular overlap bandwidth (Hz) or mask-integrated power (W).
+
+    This legacy helper is retained for compatibility. New link-budget code
+    should use :func:`spectral_coupling_bins` so propagation can be evaluated
+    separately at each overlapping spectral component.
+    """
+    components = spectral_coupling_bins(tx, rx)
+    if 'emission_mask' in tx:
+        return float(sum(x['integrated_power_w'] for x in components))
+    if not components:
+        return 0.0
+    return float(components[0]['power_fraction'] * float(tx['bandwidth_hz']))
 
 
 def free_space_path_loss_db(distance_m, frequency_hz):

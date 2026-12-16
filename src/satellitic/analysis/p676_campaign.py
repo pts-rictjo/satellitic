@@ -214,11 +214,14 @@ def run_p676_clear_sky_campaign(config: P676CampaignConfig, atmosphere_source, *
             "temporal_kind": getattr(metadata, "temporal_kind", None),
             "latitude_resolution_deg": getattr(metadata, "latitude_resolution_deg", None),
             "longitude_resolution_deg": getattr(metadata, "longitude_resolution_deg", None),
-            "source_fingerprint": getattr(atmosphere_source, "_fingerprint", None),
+            "provenance": getattr(metadata, "provenance", {}) or {},
+            "source_fingerprint": (getattr(metadata, "provenance", {}) or {}).get("source_fingerprint"),
         },
         "backend": backend,
         "propagation_model": "itu-r-p.676-13-annex-1",
         "propagation_edition": "13",
+        "calculation_method": "p676_13_spatial_straight_ray_specific_attenuation",
+        "normative_layered_slant_path_method": False,
         "geometry": {"model": "spherical body; straight LOS; midpoint segments", "status": "pending"},
         "independent_reference": {"status": "not_run", "reason": "Spatial ray campaign is not equivalent to the P.835 standard-profile benchmark; configure a separate matched-profile comparison."},
         "cases": [],
@@ -238,7 +241,8 @@ def run_p676_clear_sky_campaign(config: P676CampaignConfig, atmosphere_source, *
             result = run_p676_segment_convergence(
                 geometry, provider, frequency_hz=frequency * 1e9,
                 segment_counts=config.segment_counts,
-                tolerance_db=config.absolute_tolerance_db, backend=backend,
+                tolerance_db=config.absolute_tolerance_db,
+                relative_tolerance=config.relative_tolerance, backend=backend,
             )
             # With Annex 3, the highest common valid profile altitude can be
             # below 100 km. In auto mode, use the tile's common vertical top.
@@ -279,6 +283,9 @@ def run_p676_clear_sky_campaign(config: P676CampaignConfig, atmosphere_source, *
                 "segment_counts": list(config.segment_counts),
                 "max_abs_delta_db_by_pair": list(result.max_abs_delta_db),
                 "rms_delta_db_by_pair": list(result.rms_delta_db),
+                "max_relative_delta_by_pair": list(result.max_relative_delta),
+                "absolute_tolerance_db": config.absolute_tolerance_db,
+                "relative_tolerance": config.relative_tolerance,
                 "converged": all(x["converged"] for x in path_rows),
                 "paths": path_rows,
                 "near_surface_extension": list(provider.extension_reports[extension_report_start:]),
@@ -367,7 +374,8 @@ def run_lower_boundary_sensitivity(
                 result = run_p676_segment_convergence(
                     geometry, provider, frequency_hz=frequency_ghz * 1e9,
                     segment_counts=config.segment_counts,
-                    tolerance_db=config.absolute_tolerance_db, backend=backend,
+                    tolerance_db=config.absolute_tolerance_db,
+                relative_tolerance=config.relative_tolerance, backend=backend,
                 )
                 modes[mode] = {
                     "status": "completed",
@@ -375,6 +383,7 @@ def run_lower_boundary_sensitivity(
                         float(np.asarray(value).ravel()[0]) for value in result.attenuation_db
                     ],
                     "max_abs_delta_db_by_pair": list(result.max_abs_delta_db),
+                    "max_relative_delta_by_pair": list(result.max_relative_delta),
                     "converged": bool(result.converged),
                 }
                 if provider.extension_reports:

@@ -6,6 +6,7 @@ from .visibility import (
 )
 from .pointing import PointingSample, PointingError, resolve_pointing
 from .link_pipeline import RadioLinkAnalyzer, RadioLinkBatchResult, RadioLinkError
+from .statistics import TemporalStatisticsOperator, TemporalStatisticsResult, TemporalStatisticsError
 from .study import (StudyPlan, StudyPlanError, RadioStudyRunner, StudyResult,
                     PropagationProfile, PropagationOutput, PropagationContext, PropagationAdapter,
                     PyITUP676BatchAdapter, make_pyitu_p676_batch_adapter,
@@ -21,7 +22,7 @@ from .p676_campaign import (CampaignStation, P676CampaignConfig, build_campaign_
 from .avoidance import (AvoidanceError, AngularAvoidanceResult, angular_avoidance_keep_mask, combine_eligibility_mask)
 from .radio import (
     RadioError, LinkGeometry, enu_basis, ecef_los_to_az_el,
-    antenna_gain_dbi, spectral_overlap_hz, free_space_path_loss_db,
+    antenna_gain_dbi, spectral_overlap_hz, spectral_coupling_bins, free_space_path_loss_db,
     received_power_dbw, pfd_dbw_m2, thermal_noise_dbw,
     aggregate_interference_dbw, interference_ratios,
     apply_pyitu_attenuation, pyitu_p676_batch, pyitu_p838_rain_specific_attenuation,
@@ -35,6 +36,7 @@ __all__ = [
     'VisibilityAnalyzer', 'VisibilityBatchResult', 'BaselineAnalyzer', 'BaselineBatchResult',
     'PointingSample', 'PointingError', 'resolve_pointing',
     'RadioLinkAnalyzer', 'RadioLinkBatchResult', 'RadioLinkError',
+    'TemporalStatisticsOperator', 'TemporalStatisticsResult', 'TemporalStatisticsError',
     'StudyPlan', 'StudyPlanError', 'RadioStudyRunner', 'StudyResult',
     'PropagationProfile', 'PropagationOutput', 'PropagationContext', 'PropagationAdapter',
     'PyITUP676BatchAdapter', 'make_pyitu_p676_batch_adapter', 'LinkGeometryBatch',
@@ -47,7 +49,7 @@ __all__ = [
     'run_p835_standard_profile_reference_suite', 'run_lower_boundary_sensitivity',
     'AvoidanceError', 'AngularAvoidanceResult', 'angular_avoidance_keep_mask', 'combine_eligibility_mask',
     'RadioError', 'LinkGeometry', 'enu_basis', 'ecef_los_to_az_el',
-    'antenna_gain_dbi', 'spectral_overlap_hz', 'free_space_path_loss_db',
+    'antenna_gain_dbi', 'spectral_overlap_hz', 'spectral_coupling_bins', 'free_space_path_loss_db',
     'received_power_dbw', 'pfd_dbw_m2', 'thermal_noise_dbw',
     'aggregate_interference_dbw', 'interference_ratios',
     'apply_pyitu_attenuation', 'pyitu_p676_batch', 'pyitu_p838_rain_specific_attenuation',

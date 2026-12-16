@@ -201,10 +201,32 @@ end-to-end trajectory-to-radio evaluation or JAX kernels for these radio
 operators.
 
 For mask-based spectral coupling, TX `emission_mask` bins specify offset,
-width and PSD in dBW/Hz; RX `filter_mask` bins specify offset, width and gain
-dB. The result is integrated received spectral power (W) for the supplied
-spectral-density reference. Without masks, the helper returns rectangular
-occupied-band overlap in Hz.
+width and absolute PSD in dBW/Hz; RX `filter_mask` bins specify offset, width
+and power gain in dB. Mask bins are piecewise constant and bins within each
+mask must not overlap (overlap would double-count power). Their intersections
+are retained as separate frequency components rather than collapsed at the
+transmitter centre frequency. Each mask-bin intersection is integrated using
+Gauss-Legendre frequency quadrature (three points by default); a link may set
+`spectral_quadrature_order` from 1 to 16. Wider bins near strong absorption
+features should use a higher order and a convergence check.
+
+The radio-link pipeline integrates received power in linear units over those
+components. Free-space loss and any injected propagation model are evaluated
+at each quadrature frequency within the actual TX/RX overlap. Legacy scalar propagation
+callables are invoked once per component. `PropagationAdapter` can batch the
+frequency vector when its implementation provides `evaluate_spectrum`; the
+built-in `PyITUP676BatchAdapter` uses this path and samples the atmospheric ray
+provider once for all spectral components.
+
+Without masks, the pipeline retains a rectangular occupied-band approximation:
+it scales total conducted TX power by the rectangular overlap fraction and
+evaluates propagation at the centre of the overlap. This is a narrowband / flat
+in-band approximation; it does not resolve frequency-dependent loss within a
+rectangular channel. Antenna pattern gain is currently assumed constant across
+the configured spectral components. Mask PSD values are absolute, not
+normalised to `power_dbw`; the existing TX gain convention is retained (TX
+antenna gain is added when `power_dbw` is present, while an EIRP-referenced PSD
+can be supplied without it).
 
 ### pyitu 0.12 integration
 
@@ -349,12 +371,24 @@ available). This is not a substitute for a spacecraft attitude quaternion;
 attitude-driven antenna frames and boresight-relative pointing are subsequent
 work. Grid pattern coordinates are absolute in the stated local frame.
 
-The eligibility sequence is geometric visibility, service elevation,
-NGSO-GSO avoidance, then per-link spectral overlap. The avoidance GSO group is
-resolved independently; any candidate/GSO overlap is removed from the NGSO
-candidate set. `radio_eligible_mask` is the union of candidate/observer pairs
-that pass all these gates for at least one configured link. Visibility and
-service masks remain unmodified.
+Eligibility is role-dependent. Wanted links require victim visibility,
+service elevation and permission for the satellite to serve the terrestrial
+point. Interference links require victim visibility and an active configured
+transmitter; they are not excluded merely because the satellite is not allowed
+to serve that victim or is below the wanted-service elevation threshold. This
+reflects that a satellite serving another location can still illuminate the
+victim receiver.
+
+NGSO-GSO avoidance is calculated as a separate geometric mask. Its
+`effect` defaults to `service_only`: it constrains wanted/service eligibility
+but does not imply that an NGSO transmitter has stopped radiating. Set
+`baseline.ngso_gso_avoidance.effect: transmitter_suppression` only when the
+scenario explicitly assumes that the avoidance mechanism physically
+suppresses emissions. In that mode the mask applies to both wanted and
+interference links. `wanted_eligible_mask` and
+`interference_eligible_mask` expose the role-specific results;
+`radio_eligible_mask` is their union. The independently resolved GSO group is
+still removed from the NGSO candidate population to avoid double-counting.
 
 Without masks, spectral overlap scales conducted TX power by the rectangular
 band-overlap fraction. If TX `emission_mask` and RX `filter_mask` are both
@@ -431,3 +465,58 @@ realization operators are implemented. See
 See `doc/ATMOSPHERIC_RAY_INTEGRATION_0.3.2.md` for regional tile planning,
 antimeridian handling, convergence checks, backend benchmarking and the
 explicit boundary before P.618.
+
+## Time-aware statistics
+
+`analysis.statistics.TemporalStatisticsOperator` is the reusable statistics
+operator for trajectory-sampled metrics. It reports frame exceedance and
+elapsed-time exceedance separately; protection criteria configured with
+`time_percentage` are evaluated against the elapsed-time result, not the
+fraction of stored frames.
+
+The operator requires finite, strictly increasing timestamps. A continuous
+interval contributes only when both endpoint values are present (not NaN) and
+the interval is not classified as a trajectory gap. By default, an interval
+longer than three times the median sample interval is a gap. Set
+`study.statistics.max_gap_s` to use an explicit limit; `gap_factor` controls
+the default detector (default 3.0). Gaps are excluded from both the numerator
+and denominator of time exceedance. `coverage_percentage` reports the
+continuous observed duration divided by the full first-to-last trajectory
+span; `unobserved_interval_count` and `unobserved_duration_s` also expose
+intervals excluded because of a gap or missing endpoint value, so missing coverage is visible rather than silently treated as clear
+or interfering time. Protection criteria require complete time coverage by
+default; if any gaps or missing metric intervals remain, `passed` is `null`
+rather than an unjustified pass/fail. Set
+`study.statistics.require_complete_coverage` to `false` only when an
+observed-interval-only decision is explicitly intended.
+
+Within each continuous interval, threshold crossings are linearly interpolated
+between endpoint values. The reported time exceedance is the fraction of
+continuous observed duration above the threshold. A single-frame trajectory
+has frame statistics but no measurable time percentage; time-based protection
+criteria therefore have `passed: null` until at least one valid interval is
+available.
+
+Frame percentiles use NumPy's deterministic `inverted_cdf` estimator. The
+time-weighted percentiles use the same weighted inverted-CDF convention, with
+half of each valid interval's duration assigned to each endpoint sample.
+This is a reproducible duration-weighted empirical estimator, not a continuous
+value-distribution quantile. The analysis result records the estimator and gap
+configuration. `TemporalStatisticsOperator` can also be used independently
+for other sampled metrics.
+
+Example:
+
+```python
+from satellitic.analysis import TemporalStatisticsOperator
+
+stats = TemporalStatisticsOperator(
+    percentiles=(50, 95, 99), max_gap_s=30.0
+)
+result = stats.evaluate(
+    timestamps_s=[0.0, 1.0, 2.0, 12.0],
+    values=[-20.0, -5.0, 5.0, 10.0],
+    threshold=0.0,
+)
+print(result.as_dict())
+```

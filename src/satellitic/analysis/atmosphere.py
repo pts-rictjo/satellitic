@@ -303,12 +303,35 @@ class AtmosphereRegionManager:
 
     @staticmethod
     def _common_top(fields):
+        """Find the common top supported by jointly valid atmospheric states.
+
+        Altitude coordinates alone do not establish atmospheric coverage:
+        pressure, temperature and water-vapour density must all be usable at
+        the same level. Internal missing states are rejected because silently
+        interpolating across them would turn a discontinuous data column into
+        an apparently complete profile.
+        """
         tops = []
         for field in fields:
             z = np.asarray(field.altitude_km_amsl, dtype=np.float64)
-            column_tops = np.nanmax(np.where(np.isfinite(z), z, np.nan), axis=-1)
-            tops.append(float(np.nanmin(column_tops)))
-        top = float(np.nanmin(tops))
+            p = np.asarray(field.pressure_total_hpa, dtype=np.float64)
+            t = np.asarray(field.temperature_k, dtype=np.float64)
+            rho = np.asarray(field.water_vapour_density_g_m3, dtype=np.float64)
+            joint = (np.isfinite(z) & np.isfinite(p) & np.isfinite(t) &
+                     np.isfinite(rho) & (p > 0) & (t > 0) & (rho >= 0))
+            counts = np.sum(joint, axis=-1)
+            if np.any(counts < 2):
+                raise StudyPlanError("Prepared atmospheric tile contains a column with fewer than two jointly valid levels")
+            column_bottom = np.min(np.where(joint, z, np.inf), axis=-1)
+            column_top = np.max(np.where(joint, z, -np.inf), axis=-1)
+            finite_z = np.isfinite(z)
+            internal_missing = (finite_z & ~joint &
+                                (z > column_bottom[..., None]) &
+                                (z < column_top[..., None]))
+            if np.any(internal_missing):
+                raise StudyPlanError("Prepared atmospheric tile contains missing atmospheric states inside its joint vertical coverage")
+            tops.append(float(np.min(column_top)))
+        top = float(np.min(tops))
         if not np.isfinite(top) or top <= 0:
             raise StudyPlanError("Prepared atmospheric tiles have no positive common upper altitude")
         return top
