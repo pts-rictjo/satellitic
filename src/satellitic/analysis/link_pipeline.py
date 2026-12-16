@@ -20,6 +20,8 @@ from .radio import (RadioError, antenna_gain_dbi, ecef_los_to_az_el,
 from .avoidance import angular_avoidance_keep_mask
 from .study import LinkGeometryBatch
 from .statistics import TemporalStatisticsOperator, TemporalStatisticsError
+from .protection import (resolve_acm_diagnostic, evaluate_acm_is_diagnostic,
+                         ProtectionConfigurationError)
 
 
 @dataclass(frozen=True)
@@ -136,7 +138,7 @@ class RadioLinkAnalyzer:
                 isinstance(x, bool) or not isinstance(x, (int, float)) or not np.isfinite(x) or not 0 <= x <= 100
                 for x in self.statistics_percentiles)):
             raise RadioLinkError('study.statistics.percentiles must contain values in [0, 100]')
-        metrics = statistics_cfg.get('metrics', ('I/N', 'I/S'))
+        metrics = statistics_cfg.get('metrics', ('I/N',))
         if not isinstance(metrics, (list, tuple)) or not set(metrics).issubset({'I/N', 'I/S'}):
             raise RadioLinkError("study.statistics.metrics currently supports only 'I/N' and 'I/S'")
         self.statistics_metrics = tuple(metrics)
@@ -214,6 +216,12 @@ class RadioLinkAnalyzer:
         if ambiguous:
             raise RadioLinkError(f'Multiple receiver stations at one ground point cannot yet be aggregated as one victim: {ambiguous}')
         self.receiver_for_point = {i: next(iter(v)) for i,v in receiver_by_point.items()}
+        try:
+            receiver_definitions = [self.scenario.stations[rid].get('receiver', {})
+                                    for rid in sorted(set(self.receiver_for_point.values()))]
+            self.acm_is_config = resolve_acm_diagnostic(protection_cfg, receiver_definitions)
+        except ProtectionConfigurationError as exc:
+            raise RadioLinkError(f'Invalid optional ACM I/S diagnostic: {exc}') from exc
         self.avoidance = (scenario.raw.get('baseline') or {}).get('ngso_gso_avoidance') or scenario.raw.get('ngso_gso_avoidance')
         self.gso_indices = np.empty(0, dtype=np.int64)
         self.avoidance_effect = 'service_only'
@@ -284,6 +292,7 @@ class RadioLinkAnalyzer:
                                 else 'avoidance explicitly suppresses transmitter emissions for wanted and interference links')
                 }),
                 'propagation_models_available': sorted(self.propagation_models),
+            'acm_is_diagnostic': self.acm_is_config,
                 'geometry_model': 'spherical body, uniform rotation, inertial TRJ positions'}
 
     def iter_results(self):
@@ -438,6 +447,12 @@ class RadioLinkAnalyzer:
                         propagation_losses = []
                         for fi, prop_result in enumerate(prop_results):
                             result_mode = getattr(prop_result, 'mode', 'deterministic')
+                            result_status = getattr(prop_result, 'status', 'ok')
+                            if result_status != 'ok':
+                                raise RadioLinkError(
+                                    f'Propagation profile {prop_name!r} returned status={result_status!r}; '
+                                    'only complete status=ok results can enter deterministic link calculations.'
+                                )
                             if result_mode != 'deterministic':
                                 raise RadioLinkError(
                                     f'Propagation profile {prop_name!r} returned mode {result_mode!r}; '
@@ -461,6 +476,10 @@ class RadioLinkAnalyzer:
                                     'mode': result_mode, 'edition': getattr(prop_result, 'edition', None),
                                     'frequency_hz': float(frequencies[fi]),
                                     'diagnostics': getattr(prop_result, 'diagnostics', {}),
+                                    'status': result_status,
+                                    'validity': getattr(prop_result, 'validity', {}),
+                                    'provenance': getattr(prop_result, 'provenance', {}),
+                                    'warnings': list(getattr(prop_result, 'warnings', ())),
                                 })
                     else:
                         propagation_losses = []
@@ -472,6 +491,12 @@ class RadioLinkAnalyzer:
                                 time_s=times, geometry=link_geometry, link_id=link_id,
                                 transmitter_station_id=txid, receiver_station_id=rxid)
                             result_mode = getattr(prop_result, 'mode', 'deterministic')
+                            result_status = getattr(prop_result, 'status', 'ok')
+                            if result_status != 'ok':
+                                raise RadioLinkError(
+                                    f'Propagation profile {prop_name!r} returned status={result_status!r}; '
+                                    'only complete status=ok results can enter deterministic link calculations.'
+                                )
                             if result_mode != 'deterministic':
                                 raise RadioLinkError(
                                     f'Propagation profile {prop_name!r} returned mode {result_mode!r}; '
@@ -495,6 +520,10 @@ class RadioLinkAnalyzer:
                                     'mode': result_mode, 'edition': getattr(prop_result, 'edition', None),
                                     'frequency_hz': float(frequency),
                                     'diagnostics': getattr(prop_result, 'diagnostics', {}),
+                                    'status': result_status,
+                                    'validity': getattr(prop_result, 'validity', {}),
+                                    'provenance': getattr(prop_result, 'provenance', {}),
+                                    'warnings': list(getattr(prop_result, 'warnings', ())),
                                 })
                     # Integrate received power over spectral components in linear
                     # units. Every component gets its own propagation loss and
@@ -549,23 +578,32 @@ class RadioLinkAnalyzer:
             is_db = np.full_like(interference_agg, np.nan)
             wanted_valid = np.isfinite(wanted_agg)
             np.subtract(interference_agg, wanted_agg, out=is_db, where=wanted_valid)
-            yield RadioLinkBatchResult(batch.frame_start,times,all_candidates,tuple(str(x[0].get('id',i)) for i,x in enumerate(self._resolved)),
-                visible,service,avoidance_mask,radio_mask,wanted_radio_mask,interference_radio_mask,
-                powers,interference_agg,wanted_agg,noise,in_db,is_db,
-                {'avoidance_backend':sorted(avoidance_backends),
+            acm_diagnostic = None
+            if self.acm_is_config is not None:
+                acm_diagnostic = evaluate_acm_is_diagnostic(
+                    interference_agg, wanted_agg, noise[None, :],
+                    required_cn_db=self.acm_is_config['required_cn_db'])
+            batch_diagnostics = {'avoidance_backend':sorted(avoidance_backends),
                  'avoidance_effect': self.avoidance_effect if self.avoidance else None,
                  'candidate_global_indices':all_candidates.tolist(),
                  'read_global_indices':batch.particle_indices.tolist(),'roles':roles,
-                 'propagation':propagation_records})
+                 'propagation':propagation_records}
+            if acm_diagnostic is not None:
+                batch_diagnostics['acm_is'] = acm_diagnostic
+            yield RadioLinkBatchResult(batch.frame_start,times,all_candidates,tuple(str(x[0].get('id',i)) for i,x in enumerate(self._resolved)),
+                visible,service,avoidance_mask,radio_mask,wanted_radio_mask,interference_radio_mask,
+                powers,interference_agg,wanted_agg,noise,in_db,is_db,batch_diagnostics)
 
     def run(self):
         # Retain only per-frame/per-observer summaries. The full T×G×S link
         # arrays remain available through iter_results(), but run() must not
         # keep every dense batch alive for long trajectories.
-        in_chunks=[]; is_chunks=[]; time_chunks=[]; frames=0; satellite_ids=set()
+        in_chunks=[]; is_chunks=[]; time_chunks=[]; acm_chunks=[]; frames=0; satellite_ids=set()
         for batch in self.iter_results():
             in_chunks.append(np.asarray(batch.in_db))
             is_chunks.append(np.asarray(batch.is_db))
+            if self.acm_is_config is not None:
+                acm_chunks.append({key: np.asarray(value) for key, value in batch.diagnostics['acm_is'].items()})
             time_chunks.append(np.asarray(batch.time_s, dtype=np.float64))
             frames += len(batch.time_s)
             satellite_ids.update(map(int, batch.satellite_indices))
@@ -596,6 +634,29 @@ class RadioLinkAnalyzer:
                     float(np.quantile(valid, p/100.0, method='inverted_cdf')) if valid.size else None
                 )
             return result
+        acm_summary = None
+        if self.acm_is_config is not None:
+            keys = acm_chunks[0].keys()
+            combined = {key: np.concatenate([chunk[key] for chunk in acm_chunks], axis=0)
+                        for key in keys}
+            acm_summary = {
+                **self.acm_is_config,
+                'reference': 'configured receiver ACM required C/N threshold',
+                'statistics': {
+                    'I/S': describe(combined['is_db']),
+                    'C/N_before_interference': describe(combined['cn_before_db']),
+                    'C/N_after_interference': describe(combined['cn_after_db']),
+                    'ACM_margin_before': describe(combined['margin_before_db']),
+                    'ACM_margin_after': describe(combined['margin_after_db']),
+                    'ACM_margin_consumed': describe(combined['margin_consumed_db']),
+                    'mode_satisfied_after_interference': {
+                        'valid_samples': int(np.isfinite(combined['cn_after_db']).sum()),
+                        'satisfied_samples': int(np.sum(combined['mode_satisfied_after'])),
+                        'satisfied_percentage': (100.0 * float(np.mean(combined['mode_satisfied_after']))
+                                                 if combined['mode_satisfied_after'].size else None),
+                    },
+                },
+            }
         criteria=[]
         for criterion in self.protection_criteria:
             ctype=str(criterion.get('type','')).casefold()
@@ -650,4 +711,5 @@ class RadioLinkAnalyzer:
                           'gap_policy': {'max_gap_s': self.statistics_max_gap_s,
                                          'gap_factor': self.statistics_gap_factor},
                           'require_complete_coverage_for_protection': self.statistics_require_complete_coverage},
-            'protection_criteria':criteria}
+            'protection_criteria':criteria,
+            'acm_is_diagnostic': acm_summary}

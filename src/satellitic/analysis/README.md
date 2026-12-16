@@ -520,3 +520,42 @@ result = stats.evaluate(
 )
 print(result.as_dict())
 ```
+
+## Propagation result contract
+
+See [`doc/PROPAGATION_RESULT_CONTRACT.md`](../../../doc/PROPAGATION_RESULT_CONTRACT.md)
+for the structural adapter contract, supported result modes and current
+statistical-execution boundary.
+
+### Primary I/N and optional ACM I/S diagnostic
+
+The default statistics request is now I/N only. I/S can still be requested
+explicitly as a generic statistic, but the ACM I/S diagnostic is a separate,
+opt-in analysis configured under `protection.diagnostics.acm_is`. It is not
+run unless `enabled: true` and both `modulation` and `coding_rate` are supplied.
+The selected mode must exist in each participating receiver's `acm_modes`
+list and include a finite `required_cn_db`; there is no implicit QAM mode or
+threshold. The diagnostic reports I/S, C/N before and after interference,
+ACM margin before and after interference, and consumed margin. It does not
+alter the primary I/N protection criteria or pass/fail results.
+
+Example receiver mode declaration:
+
+```yaml
+receiver:
+  acm_modes:
+    - modulation: 256-QAM
+      coding_rate: "3/4"
+      required_cn_db: 26.0
+```
+
+Example study opt-in:
+
+```yaml
+protection:
+  diagnostics:
+    acm_is:
+      enabled: true
+      modulation: 256-QAM
+      coding_rate: "3/4"
+```

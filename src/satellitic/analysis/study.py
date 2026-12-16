@@ -62,13 +62,23 @@ class LinkGeometryBatch:
 
 @dataclass(frozen=True)
 class PropagationOutput:
-    """Normalised propagation output; attenuation is always dB of path loss."""
-    attenuation_db: Any
+    """Application-side view of the pyitu propagation result contract.
+
+    ``attenuation_db`` is used for deterministic values or stochastic
+    realizations. Statistical models instead expose ``exceedance_curves``;
+    the frame-by-frame radio operator deliberately does not consume them.
+    """
+    attenuation_db: Any | None
     model: str
     mode: str
     edition: str | None = None
     components_db: Mapping[str, Any] = field(default_factory=dict)
     diagnostics: Mapping[str, Any] = field(default_factory=dict)
+    exceedance_curves: Mapping[str, Any] = field(default_factory=dict)
+    status: str = "ok"
+    validity: Mapping[str, Any] = field(default_factory=dict)
+    provenance: Mapping[str, Any] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -83,7 +93,8 @@ class PropagationAdapter:
     context: Any = field(default=None, repr=False, compare=False)
 
     def _normalise_result(self, result):
-        if isinstance(result, PropagationOutput):
+        if isinstance(result, PropagationOutput) or all(
+                hasattr(result, name) for name in ("model", "mode", "attenuation_db")):
             if result.model != self.profile.model:
                 raise StudyPlanError(
                     f"Adapter for {self.profile.id!r} returned model {result.model!r}, "
@@ -100,7 +111,21 @@ class PropagationAdapter:
                     f"Adapter for {self.profile.id!r} returned edition {result.edition!r}, "
                     f"expected {self.profile.edition!r}"
                 )
-            return result
+            if isinstance(result, PropagationOutput):
+                return result
+            # Structural interoperability: pyitu PropagationResult is accepted
+            # without making pyitu a mandatory satellitic runtime dependency.
+            return PropagationOutput(
+                attenuation_db=result.attenuation_db, model=result.model,
+                mode=result.mode, edition=getattr(result, "edition", None),
+                components_db=getattr(result, "components_db", {}),
+                diagnostics=getattr(result, "diagnostics", {}),
+                exceedance_curves=getattr(result, "exceedance_curves", {}),
+                status=getattr(result, "status", "ok"),
+                validity=getattr(result, "validity", {}),
+                provenance=getattr(result, "provenance", {}),
+                warnings=tuple(getattr(result, "warnings", ())),
+            )
         return PropagationOutput(
             attenuation_db=result, model=self.profile.model, mode=self.profile.mode,
             edition=self.profile.edition,
@@ -128,6 +153,8 @@ class PropagationAdapter:
         raw = method(profile=self.profile, context=self.context,
                      frequency_hz=frequencies, **link_inputs)
         normalised = self._normalise_result(raw)
+        if normalised.mode == "statistical":
+            raise StudyPlanError("Statistical propagation curves are not spectral frame values; use the statistical propagation operator")
         values = np.asarray(normalised.attenuation_db, dtype=np.float64)
         if values.ndim < 1 or values.shape[0] != frequencies.size:
             raise StudyPlanError(
@@ -138,6 +165,8 @@ class PropagationAdapter:
             attenuation_db=values[i], model=normalised.model, mode=normalised.mode,
             edition=normalised.edition, components_db=normalised.components_db,
             diagnostics={**dict(normalised.diagnostics), "frequency_hz": float(frequencies[i])},
+            status=normalised.status, validity=normalised.validity,
+            provenance=normalised.provenance, warnings=normalised.warnings,
         ) for i in range(frequencies.size)]
 
 
@@ -358,7 +387,7 @@ class StudyPlan:
                 or not math.isfinite(float(x)) or not 0 <= float(x) <= 100
                 for x in percentiles)):
             raise StudyPlanError("study.statistics.percentiles must be a non-empty array in [0, 100]")
-        metrics = statistics_cfg.get("metrics", ["I/N", "I/S"])
+        metrics = statistics_cfg.get("metrics", ["I/N"])
         if not isinstance(metrics, list) or not set(metrics).issubset({"I/N", "I/S"}):
             raise StudyPlanError("study.statistics.metrics currently supports only I/N and I/S")
 
