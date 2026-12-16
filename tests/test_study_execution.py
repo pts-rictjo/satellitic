@@ -169,3 +169,55 @@ def test_auto_precision_is_resolved_after_trajectory_precision_is_known():
     context.configure_precision("float64")
     assert context.precision == "float64"
     assert context._jax_precision_configured is True
+
+
+def test_pyitu_p676_adapter_batches_spectral_frequencies_with_one_ray_sample():
+    pytest.importorskip('pyitu')
+    from satellitic.analysis.study import (
+        PropagationProfile, PropagationAdapter, PyITUP676BatchAdapter,
+    )
+
+    calls = []
+    def provider(**kwargs):
+        calls.append(kwargs)
+        return {
+            'pressure_dry_hpa': np.asarray([[[800.0, 500.0], [800.0, 500.0]]]),
+            'vapour_pressure_hpa': np.asarray([[[10.0, 1.0], [10.0, 1.0]]]),
+            'temperature_k': np.asarray([[[280.0, 250.0], [280.0, 250.0]]]),
+            'segment_length_km': np.asarray([[[1.0, 1.0], [1.0, 1.0]]]),
+        }
+
+    profile = PropagationProfile(
+        id='p676', model='itu-r-p.676-13-annex-1', edition='13', backend='numpy'
+    )
+    function = PyITUP676BatchAdapter(provider)
+    adapter = PropagationAdapter(profile, function)
+    results = adapter.evaluate_spectrum(
+        np.asarray([10e9, 60e9]), geometry=object(),
+        elevation_deg=np.asarray([[30.0, 30.0]])
+    )
+    assert len(calls) == 1
+    assert len(results) == 2
+    assert results[0].attenuation_db.shape == (1, 2)
+    assert results[1].attenuation_db.shape == (1, 2)
+    assert not np.allclose(results[0].attenuation_db, results[1].attenuation_db)
+
+    pytest.importorskip('jax')
+    jax_calls = []
+    def jax_provider(**kwargs):
+        jax_calls.append(kwargs)
+        return provider(**kwargs)
+    jax_profile = PropagationProfile(
+        id='p676-jax', model='itu-r-p.676-13-annex-1', edition='13', backend='jax'
+    )
+    jax_adapter = PropagationAdapter(jax_profile, PyITUP676BatchAdapter(jax_provider))
+    jax_results = jax_adapter.evaluate_spectrum(
+        np.asarray([10e9, 60e9]), geometry=object(),
+        elevation_deg=np.asarray([[30.0, 30.0]])
+    )
+    assert len(jax_calls) == 1
+    assert jax_results[0].attenuation_db.shape == (1, 2)
+    assert jax_results[1].attenuation_db.shape == (1, 2)
+    assert not np.allclose(jax_results[0].attenuation_db, jax_results[1].attenuation_db)
+    np.testing.assert_allclose(jax_results[0].attenuation_db, results[0].attenuation_db, rtol=2e-5)
+    np.testing.assert_allclose(jax_results[1].attenuation_db, results[1].attenuation_db, rtol=2e-5)

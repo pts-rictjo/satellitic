@@ -84,7 +84,8 @@ def test_campaign_runner_writes_a_machine_readable_report(tmp_path):
         def metadata(self):
             return AtmosphereMetadata("synthetic", "uniform test atmosphere", "test", None,
                                       latitude_resolution_deg=0.25,
-                                      longitude_resolution_deg=0.25)
+                                      longitude_resolution_deg=0.25,
+                                      provenance={"source_fingerprint": "synthetic-source-id"})
 
         def load_region(self, latitude_bounds, longitude_bounds, *, margin_deg=0.25):
             lat = np.arange(max(-90, latitude_bounds[0] - margin_deg),
@@ -125,6 +126,9 @@ def test_campaign_runner_writes_a_machine_readable_report(tmp_path):
     assert provenance["extension_dependent_sample_count"] >= 0
     assert len(provenance["extension_dependent_samples_by_ray"]) == 4
     assert report["summary"]["overall_status"] == "incomplete_independent_reference_not_run"
+    assert report["atmosphere"]["source_fingerprint"] == "synthetic-source-id"
+    assert report["calculation_method"] == "p676_13_spatial_straight_ray_specific_attenuation"
+    assert report["normative_layered_slant_path_method"] is False
 
     from satellitic.analysis import run_lower_boundary_sensitivity
     sensitivity = run_lower_boundary_sensitivity(

@@ -268,7 +268,13 @@ def test_p676_segment_convergence_reports_successive_differences():
     assert result.segment_counts == (8, 16, 32)
     assert len(result.max_abs_delta_db) == 2
     assert result.converged
+    assert len(result.max_relative_delta) == 2
     assert result.attenuation_db[-1].shape == (1, 1)
+    relative_strict = run_p676_segment_convergence(
+        geometry((R_EARTH + 500_000.0, 0.0, 0.0)), provider,
+        frequency_hz=10e9, segment_counts=(8, 16, 32),
+        tolerance_db=1.0, relative_tolerance=1e-20)
+    assert not relative_strict.converged
 
 
 def test_region_manager_samples_real_ray_crossing_antimeridian():
@@ -398,3 +404,26 @@ def test_provider_lower_boundary_extension_rejects_excessive_gap():
         segment_count=4, lower_boundary_extension_max_m=10.0)
     with pytest.raises(StudyPlanError, match="does not extrapolate"):
         provider(profile=None, context=None, geometry=geometry((R_EARTH + 500_000.0, 0.0, 0.0)))
+
+
+def test_region_manager_common_top_uses_jointly_valid_atmospheric_levels():
+    pytest.importorskip("pyitu")
+    from pyitu.atmosphere import AtmosphereMetadata, AtmosphericField
+    from satellitic.analysis import AtmosphereRegionManager
+
+    axis = np.array([0.0, 1.0])
+    z_axis = np.array([0.0, 50.0, 100.0])
+    shape = (2, 2, 3)
+    z = np.broadcast_to(z_axis, shape).copy()
+    p = np.broadcast_to(np.array([1000.0, 500.0, 1.0]), shape).copy()
+    t = np.broadcast_to(np.array([288.0, 250.0, 200.0]), shape).copy()
+    rho = np.broadcast_to(np.array([7.0, 1.0, 0.001]), shape).copy()
+    p[1, 1, 2] = np.nan  # altitude exists, but the state is not jointly valid
+    field = AtmosphericField(axis, axis, z, p, t, rho,
+        AtmosphereMetadata("test", "joint coverage", "annual", None))
+    assert AtmosphereRegionManager._common_top([field]) == 50.0
+
+    p[1, 1, 2] = 1.0
+    p[1, 1, 1] = np.nan  # an internal hole must not be silently bridged
+    with pytest.raises(Exception, match="missing atmospheric states inside"):
+        AtmosphereRegionManager._common_top([field])
