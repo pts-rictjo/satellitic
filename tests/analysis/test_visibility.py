@@ -1,6 +1,7 @@
 import json
 import struct
 import numpy as np
+import pytest
 
 from satellitic.analysis import AnalysisScenario, StudyRecipe, VisibilityAnalyzer, TrajectorySource
 
@@ -560,6 +561,7 @@ def test_avoidance_angle_boundary_is_retained_and_inside_is_excluded():
 
 def test_visibility_radio_link_pipeline_applies_shared_avoidance_with_sparse_global_indices(tmp_path):
     """The radio eligibility mask uses the same global-index mapping as baseline."""
+    from satellitic.analysis import RadioLinkAnalyzer
     path, _ = _write_interleaved_population_fixture(tmp_path)
     scenario_data = {
         'schema': 'satellitic.scenario', 'schema_version': 2,
@@ -579,6 +581,14 @@ def test_visibility_radio_link_pipeline_applies_shared_avoidance_with_sparse_glo
             'TX': {'transmitter': {'frequency_hz': 10e9, 'bandwidth_hz': 10e6}},
         },
         'satellite_station_assignments': {'NGSO-A': ['TX'], 'NGSO-B': ['TX']},
+        'baseline': {'ngso_gso_avoidance': {
+            'angle_deg': 5.0, 'gso_group': 'gso', 'candidate_chunk_size': 1, 'backend': 'numpy'
+        }},
+        'links': [{
+            'id': 'ngso-interference', 'type': 'satellite_to_ground', 'role': 'interference',
+            'satellite_group': 'ngso', 'transmitter_station_id': 'TX',
+            'receiver_station_id': 'RX', 'ground_point_ids': ['GS0']
+        }],
         'satellite_groups': {
             'ngso': {'selection': {'parent': 'Earth', 'types': ['Satellite'], 'name_contains': 'NGSO'}},
             'gso': {'selection': {'parent': 'Earth', 'types': ['Satellite'], 'name_contains': 'GSO-1'}},
@@ -616,6 +626,21 @@ def test_visibility_radio_link_pipeline_applies_shared_avoidance_with_sparse_glo
     assert report['enabled'] is True
     assert report['gso_satellite_count'] == 1
     assert 'visibility and service eligibility remain unchanged' in report['scope']
+
+    # The same geometric avoidance cone is service-only by default. It must
+    # not imply that the NGSO transmitter has stopped radiating elsewhere.
+    radio_batch = next(RadioLinkAnalyzer(scenario, study).iter_results())
+    assert not radio_batch.avoidance_mask[0, 0, 0]
+    assert radio_batch.interference_eligible_mask[0, 0, 0]
+    assert radio_batch.radio_eligible_mask[0, 0, 0]
+    radio_preflight = RadioLinkAnalyzer(scenario, study).preflight_report()
+    assert radio_preflight['ngso_gso_avoidance']['effect'] == 'service_only'
+
+    # Suppression is available, but must be an explicit physical assumption.
+    scenario_data['baseline']['ngso_gso_avoidance']['effect'] = 'transmitter_suppression'
+    suppressed_scenario = AnalysisScenario.from_json(scenario_data)
+    suppressed = next(RadioLinkAnalyzer(suppressed_scenario, study).iter_results())
+    assert not suppressed.interference_eligible_mask[0, 0, 0]
 
 
 def test_radio_link_pipeline_uses_resolved_global_indices_and_computes_budget(tmp_path):
@@ -659,7 +684,38 @@ def test_radio_link_pipeline_uses_resolved_global_indices_and_computes_budget(tm
     assert not np.isfinite(batch.received_power_dbw[0, 1, 0])
     summary = analyzer.run()
     assert [x['status'] for x in summary['protection_criteria']] == ['evaluated', 'evaluated']
-    assert summary['protection_criteria'][1]['ground_points'][0]['passed'] is True
+    # A single frame has no measurable elapsed-time coverage.
+    assert summary['protection_criteria'][1]['ground_points'][0]['passed'] is None
+    assert summary['protection_criteria'][1]['ground_points'][0]['frame_exceedance_percentage'] == 0.0
+
+
+
+def test_radio_link_separates_wanted_service_from_interference_visibility(tmp_path):
+    from satellitic.analysis import RadioLinkAnalyzer
+    _, scenario_data, study_data = _write_fixture(tmp_path, dtype=np.float64)
+    scenario_data['simulation']['trajectory'] = str(tmp_path / 'mini.trj')
+    scenario_data['stations']['TX']['transmitter'].update({'power_dbw': 30.0})
+    # The satellite is authorised to serve G90, not G0. It is nevertheless
+    # geometrically visible from G0 and can therefore interfere with RX0.
+    scenario_data['satellite_allowed_ground_points'] = {'SAT-1': ['G90']}
+    scenario_data['links'] = [
+        {'id': 'interferer', 'type': 'satellite_to_ground', 'role': 'interference',
+         'transmitter_station_id': 'TX', 'receiver_station_id': 'RX0',
+         'ground_point_ids': ['G0']},
+        {'id': 'wanted', 'type': 'satellite_to_ground', 'role': 'wanted',
+         'transmitter_station_id': 'TX', 'receiver_station_id': 'RX0',
+         'ground_point_ids': ['G0']},
+    ]
+    scenario = AnalysisScenario.from_json(scenario_data)
+    study = StudyRecipe.from_json(study_data)
+    batch = next(RadioLinkAnalyzer(scenario, study).iter_results())
+    assert batch.visible_mask[0, 0, 0]
+    assert not batch.service_mask[0, 0, 0]
+    assert batch.interference_eligible_mask[0, 0, 0]
+    assert not batch.wanted_eligible_mask[0, 0, 0]
+    assert batch.radio_eligible_mask[0, 0, 0]
+    assert np.isfinite(batch.interference_dbw[0, 0])
+    assert batch.wanted_signal_dbw[0, 0] == -np.inf
 
 
 def test_radio_link_pipeline_keeps_ngso_and_gso_global_indices_separate(tmp_path):
@@ -784,3 +840,109 @@ def test_compiled_radio_study_runner_binds_profile_and_returns_manifest(tmp_path
     assert result.analysis['statistics']['requested_percentiles'] == [90]
     assert 'is_db' not in result.analysis['statistics']
     assert result.manifest['study_plan']['propagation']['profiles']['test_gas']['model'] == 'custom.test-gas'
+
+
+def test_radio_link_integrates_frequency_dependent_spectral_propagation(tmp_path):
+    from satellitic.analysis import RadioLinkAnalyzer, free_space_path_loss_db
+    _, scenario_data, study_data = _write_fixture(tmp_path, dtype=np.float64)
+    scenario_data['simulation']['trajectory'] = str(tmp_path / 'mini.trj')
+    scenario_data['stations']['TX']['transmitter'].update({
+        'emission_mask': [
+            {'offset_hz': -4e6, 'bin_width_hz': 2e6, 'psd_dbw_per_hz': -100.0},
+            {'offset_hz': 4e6, 'bin_width_hz': 2e6, 'psd_dbw_per_hz': -100.0},
+        ]
+    })
+    scenario_data['stations']['RX0']['receiver'].update({
+        'filter_mask': [
+            {'offset_hz': -4e6, 'bin_width_hz': 2e6, 'gain_db': 0.0},
+            {'offset_hz': 4e6, 'bin_width_hz': 2e6, 'gain_db': 0.0},
+        ]
+    })
+    scenario_data['links'] = [{
+        'id': 'spectral-interferer', 'type': 'satellite_to_ground', 'role': 'interference',
+        'transmitter_station_id': 'TX', 'receiver_station_id': 'RX0',
+        'ground_point_ids': ['G0'], 'propagation_model': 'frequency_selective'
+    }]
+    scenario = AnalysisScenario.from_json(scenario_data)
+    study = StudyRecipe.from_json(study_data)
+    calls = []
+
+    def frequency_selective_model(**kwargs):
+        frequency = float(kwargs['frequency_hz'])
+        calls.append((frequency, np.asarray(kwargs['distance_m']).copy()))
+        loss = 0.0 if frequency < 10e9 else 20.0
+        return np.full_like(kwargs['elevation_deg'], loss, dtype=float)
+
+    analyzer = RadioLinkAnalyzer(
+        scenario, study, propagation_models={'frequency_selective': frequency_selective_model}
+    )
+    spectral_preflight = analyzer.preflight_report()['spectral_coupling']['spectral-interferer']
+    assert spectral_preflight['method'] == 'mask_integrated_gauss_legendre'
+    assert spectral_preflight['quadrature_order'] == 3
+    assert spectral_preflight['frequency_component_count'] == 6
+    result = next(analyzer.iter_results())
+    nodes, weights = np.polynomial.legendre.leggauss(3)
+    expected_frequencies = np.concatenate((9.996e9 + 1e6*nodes, 10.004e9 + 1e6*nodes))
+    assert [x[0] for x in calls] == pytest.approx(expected_frequencies)
+    distance = calls[0][1]
+    component_power_w = np.concatenate((1e6*weights*10**-10, 1e6*weights*10**-10))
+    expected_w = 0.0
+    for frequency, power_w in zip(expected_frequencies, component_power_w):
+        loss_db = 0.0 if frequency < 10e9 else 20.0
+        expected_w += power_w * 10**(-free_space_path_loss_db(distance, frequency)/10) * 10**(-loss_db/10)
+    expected_dbw = 10*np.log10(expected_w)
+    assert result.received_power_dbw[0, 0, 0] == pytest.approx(expected_dbw, abs=1e-8)
+
+
+def test_radio_link_uses_batched_pyitu_adapter_for_spectral_mask(tmp_path):
+    pytest.importorskip('pyitu')
+    from satellitic.analysis import (
+        RadioLinkAnalyzer, PropagationAdapter, PropagationProfile, PyITUP676BatchAdapter,
+    )
+    _, scenario_data, study_data = _write_fixture(tmp_path, dtype=np.float64)
+    scenario_data['simulation']['trajectory'] = str(tmp_path / 'mini.trj')
+    scenario_data['stations']['TX']['transmitter'].update({
+        'emission_mask': [
+            {'offset_hz': -4e6, 'bin_width_hz': 2e6, 'psd_dbw_per_hz': -100.0},
+            {'offset_hz': 4e6, 'bin_width_hz': 2e6, 'psd_dbw_per_hz': -100.0},
+        ]
+    })
+    scenario_data['stations']['RX0']['receiver'].update({
+        'filter_mask': [
+            {'offset_hz': -4e6, 'bin_width_hz': 2e6, 'gain_db': 0.0},
+            {'offset_hz': 4e6, 'bin_width_hz': 2e6, 'gain_db': 0.0},
+        ]
+    })
+    scenario_data['links'] = [{
+        'id': 'p676-spectral', 'type': 'satellite_to_ground', 'role': 'interference',
+        'transmitter_station_id': 'TX', 'receiver_station_id': 'RX0',
+        'ground_point_ids': ['G0'], 'propagation_model': 'p676'
+    }]
+    scenario = AnalysisScenario.from_json(scenario_data)
+    study = StudyRecipe.from_json(study_data)
+    provider_calls = []
+
+    def ray_provider(**kwargs):
+        provider_calls.append(kwargs)
+        return {
+            'pressure_dry_hpa': np.asarray([[[800.0, 500.0]]]),
+            'vapour_pressure_hpa': np.asarray([[[10.0, 1.0]]]),
+            'temperature_k': np.asarray([[[280.0, 250.0]]]),
+            'segment_length_km': np.asarray([[[1.0, 1.0]]]),
+        }
+
+    profile = PropagationProfile(
+        id='p676', model='itu-r-p.676-13-annex-1', edition='13', backend='numpy'
+    )
+    adapter = PropagationAdapter(profile, PyITUP676BatchAdapter(ray_provider))
+    batch = next(RadioLinkAnalyzer(
+        scenario, study, propagation_models={'p676': adapter}
+    ).iter_results())
+    assert len(provider_calls) == 1
+    assert np.isfinite(batch.received_power_dbw[0, 0, 0])
+    records = batch.diagnostics['propagation']
+    assert len(records) == 6
+    assert sorted(x['frequency_hz'] for x in records) == pytest.approx(
+        sorted([9.996e9 + 1e6*x for x in np.polynomial.legendre.leggauss(3)[0]]
+               + [10.004e9 + 1e6*x for x in np.polynomial.legendre.leggauss(3)[0]])
+    )

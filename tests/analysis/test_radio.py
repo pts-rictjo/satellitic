@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 from satellitic.analysis import (
-    antenna_gain_dbi, spectral_overlap_hz, free_space_path_loss_db,
+    antenna_gain_dbi, spectral_overlap_hz, spectral_coupling_bins, free_space_path_loss_db,
     received_power_dbw, pfd_dbw_m2, thermal_noise_dbw,
     aggregate_interference_dbw, interference_ratios,
     ground_link_geometry, apply_pyitu_attenuation, RadioError,
@@ -105,3 +105,37 @@ def test_radio_link_api_applies_reusable_ngso_gso_avoidance_mask():
     np.testing.assert_array_equal(filtered, [[[False, True]]])
     np.testing.assert_array_equal(diagnostics.keep_mask, filtered)
     assert diagnostics.backend == 'numpy'
+
+
+def test_spectral_coupling_bins_preserve_each_overlap_frequency():
+    tx = {'frequency_hz': 10e9, 'emission_mask': [
+        {'offset_hz': -5e6, 'bin_width_hz': 2e6, 'psd_dbw_per_hz': -100},
+        {'offset_hz': 5e6, 'bin_width_hz': 2e6, 'psd_dbw_per_hz': -110},
+    ]}
+    rx = {'frequency_hz': 10e9, 'filter_mask': [
+        {'offset_hz': -5e6, 'bin_width_hz': 2e6, 'gain_db': 0},
+        {'offset_hz': 5e6, 'bin_width_hz': 2e6, 'gain_db': -3},
+    ]}
+    bins = spectral_coupling_bins(tx, rx, quadrature_order=3)
+    nodes, weights = np.polynomial.legendre.leggauss(3)
+    expected_frequencies = np.concatenate((9.995e9 + 1e6*nodes, 10.005e9 + 1e6*nodes))
+    assert [b['center_frequency_hz'] for b in bins] == pytest.approx(expected_frequencies)
+    expected_power = np.concatenate((
+        1e6*weights*10**-10,
+        1e6*weights*10**-11*10**-0.3,
+    ))
+    assert [b['integrated_power_w'] for b in bins] == pytest.approx(expected_power)
+    assert sum(b['integrated_power_w'] for b in bins) == pytest.approx(
+        2e6*10**-10 + 2e6*10**-11*10**-0.3)
+
+
+def test_overlapping_bins_are_rejected_to_prevent_double_counting():
+    tx = {'frequency_hz': 10e9, 'emission_mask': [
+        {'offset_hz': 0, 'bin_width_hz': 10e6, 'psd_dbw_per_hz': -100},
+        {'offset_hz': 1e6, 'bin_width_hz': 10e6, 'psd_dbw_per_hz': -100},
+    ]}
+    rx = {'frequency_hz': 10e9, 'filter_mask': [
+        {'offset_hz': 0, 'bin_width_hz': 20e6, 'gain_db': 0},
+    ]}
+    with pytest.raises(RadioError, match='must not overlap'):
+        spectral_coupling_bins(tx, rx)
