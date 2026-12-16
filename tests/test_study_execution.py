@@ -221,3 +221,36 @@ def test_pyitu_p676_adapter_batches_spectral_frequencies_with_one_ray_sample():
     assert not np.allclose(jax_results[0].attenuation_db, jax_results[1].attenuation_db)
     np.testing.assert_allclose(jax_results[0].attenuation_db, results[0].attenuation_db, rtol=2e-5)
     np.testing.assert_allclose(jax_results[1].attenuation_db, results[1].attenuation_db, rtol=2e-5)
+
+
+def test_pyitu_p619_gaseous_adapter_scalar_and_spectrum(tmp_path):
+    import numpy as np
+    from pyitu.p835 import atmosphere_environment, water_vapour_density
+    from satellitic.analysis import (PropagationProfile, PropagationContext,
+        make_pyitu_p619_gas_adapter)
+
+    z = np.linspace(0.0, 100.0, 1001)
+    pressure, _, temperature, _ = atmosphere_environment(Z=z)
+    rho = water_vapour_density(z, pressure, temperature)
+
+    def provider(**kwargs):
+        return {
+            "profile_height_km_amsl": z,
+            "pressure_total_hpa": pressure,
+            "temperature_k": temperature,
+            "water_vapour_density_g_m3": rho,
+            "earth_elevation_deg": np.array([[30.0, 45.0], [60.0, 90.0]]),
+            "space_station_altitude_km": 1200.0,
+            "earth_station_altitude_km": 0.0,
+        }
+
+    profile = PropagationProfile(id="p619", model="itu-r-p.619-6-attachment-c-gases", edition="6")
+    adapter = make_pyitu_p619_gas_adapter(provider)
+    context = PropagationContext({"p619": profile}, {"p619": adapter})
+    result = context.adapters["p619"](frequency_hz=83.5e9)
+    assert result.attenuation_db.shape == (2, 2)
+    assert np.all(np.isfinite(result.attenuation_db))
+    spectrum = context.adapters["p619"].evaluate_spectrum([71e9, 83.5e9], )
+    assert len(spectrum) == 2
+    assert spectrum[0].attenuation_db.shape == (2, 2)
+    assert spectrum[0].components_db["gaseous"].shape == (2, 2)
