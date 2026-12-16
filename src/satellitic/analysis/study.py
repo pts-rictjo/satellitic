@@ -161,9 +161,18 @@ class PropagationAdapter:
                 f"Spectral propagation adapter returned shape {values.shape}; "
                 f"expected a leading frequency axis of length {frequencies.size}"
             )
+        per_frequency_components = []
+        for i in range(frequencies.size):
+            components = {}
+            for name, component in normalised.components_db.items():
+                component_array = np.asarray(component)
+                components[name] = (component_array[i]
+                                    if component_array.ndim >= 1 and component_array.shape[0] == frequencies.size
+                                    else component)
+            per_frequency_components.append(components)
         return [PropagationOutput(
             attenuation_db=values[i], model=normalised.model, mode=normalised.mode,
-            edition=normalised.edition, components_db=normalised.components_db,
+            edition=normalised.edition, components_db=per_frequency_components[i],
             diagnostics={**dict(normalised.diagnostics), "frequency_hz": float(frequencies[i])},
             status=normalised.status, validity=normalised.validity,
             provenance=normalised.provenance, warnings=normalised.warnings,
@@ -633,3 +642,99 @@ class RadioStudyRunner:
     def run_to_json(self, path: str | Path) -> Path:
         """Execute the study and write its result/provenance JSON."""
         return self.run().write_json(path)
+
+
+class PyITUP619GasAdapter:
+    """Bridge P.619-6 Attachment C gaseous attenuation into study execution.
+
+    ``ray_provider`` supplies one vertical atmospheric profile and geometry
+    fields for the current link batch. Required mapping keys are
+    ``profile_height_km_amsl``, ``pressure_total_hpa``, ``temperature_k``,
+    ``water_vapour_density_g_m3``, ``earth_elevation_deg`` and
+    ``space_station_altitude_km``. ``earth_station_altitude_km`` is optional
+    (defaults to the geometry's ground_height_m). The P.619 gaseous loss is
+    reciprocal, so the adapter uses the Earth-to-space form for either radio
+    direction. It does not add free-space loss or other P.619 mechanisms.
+    """
+
+    def __init__(self, ray_provider: Callable[..., Mapping[str, Any]]):
+        if not callable(ray_provider):
+            raise TypeError("ray_provider must be callable")
+        self.ray_provider = ray_provider
+
+    def __call__(self, *, profile: PropagationProfile, context: PropagationContext,
+                 frequency_hz, **link_inputs):
+        import numpy as np
+        if profile.model != "itu-r-p.619-6-attachment-c-gases":
+            raise StudyPlanError("PyITUP619GasAdapter requires model='itu-r-p.619-6-attachment-c-gases'")
+        if profile.edition not in (None, "6"):
+            raise StudyPlanError("PyITUP619GasAdapter implements P.619-6 only")
+        if profile.mode != "deterministic":
+            raise StudyPlanError("P.619 Attachment C adapter is deterministic; statistical variability needs separate models")
+        rays = self.ray_provider(profile=profile, context=context, **link_inputs)
+        if not isinstance(rays, Mapping):
+            raise StudyPlanError("P.619 ray_provider must return a mapping")
+        required = ("profile_height_km_amsl", "pressure_total_hpa", "temperature_k",
+                    "water_vapour_density_g_m3", "earth_elevation_deg",
+                    "space_station_altitude_km")
+        missing = [key for key in required if key not in rays]
+        if missing:
+            raise StudyPlanError(f"P.619 ray_provider omitted required fields: {missing}")
+        frequencies = np.asarray(frequency_hz, dtype=np.float64)
+        if frequencies.ndim > 1 or frequencies.size == 0 or np.any(~np.isfinite(frequencies)) or np.any(frequencies <= 0):
+            raise StudyPlanError("P.619 frequency_hz must be a positive scalar or one-dimensional vector")
+        elevations = np.asarray(rays["earth_elevation_deg"], dtype=np.float64)
+        space_alt = np.asarray(rays["space_station_altitude_km"], dtype=np.float64)
+        elevations, space_alt = np.broadcast_arrays(elevations, space_alt)
+        if np.any(~np.isfinite(elevations)) or np.any((elevations < 0) | (elevations > 90)):
+            raise StudyPlanError("P.619 earth_elevation_deg must be finite and in [0, 90]")
+        earth_alt = rays.get("earth_station_altitude_km")
+        if earth_alt is None:
+            geometry = link_inputs.get("geometry")
+            ground_height = getattr(geometry, "ground_height_m", None)
+            earth_alt = 0.0 if ground_height is None else float(ground_height) / 1000.0
+        earth_alt = np.broadcast_to(np.asarray(earth_alt, dtype=np.float64), elevations.shape)
+        if np.any(~np.isfinite(earth_alt)):
+            raise StudyPlanError("P.619 earth_station_altitude_km must be finite")
+        try:
+            from pyitu.p619 import p619_gaseous_attenuation
+        except ImportError as exc:
+            raise StudyPlanError("P.619 adapter requires pyitu with P.619-6 Attachment C support") from exc
+        result_shape = (frequencies.size,) + elevations.shape if frequencies.ndim else elevations.shape
+        attenuation = np.empty(result_shape, dtype=np.float64)
+        for index in np.ndindex(elevations.shape):
+            one = p619_gaseous_attenuation(
+                frequencies / 1e9, rays["profile_height_km_amsl"],
+                rays["pressure_total_hpa"], rays["temperature_k"],
+                rays["water_vapour_density_g_m3"],
+                earth_station_altitude_km=float(earth_alt[index]),
+                space_station_altitude_km=float(space_alt[index]),
+                direction="earth_to_space", earth_elevation_deg=float(elevations[index]))
+            if frequencies.ndim:
+                attenuation[(slice(None),) + index] = one.result.attenuation_db
+            else:
+                attenuation[index] = float(one.result.attenuation_db)
+        return PropagationOutput(
+            attenuation_db=attenuation, model=profile.model, mode=profile.mode,
+            edition="6", components_db={"gaseous": attenuation},
+            diagnostics={"earth_elevation_deg": elevations,
+                         "space_station_altitude_km": space_alt,
+                         "earth_station_altitude_km": earth_alt,
+                         "frequency_hz": frequencies,
+                         "mechanisms_included": ("atmospheric_gases",)},
+            status="ok", validity={"p619_attachment_c": "positive Earth elevation only",
+                                   "overall_p619_frequency_scope_ghz": (0.1, 100.0),
+                                   "attachment_c_frequency_scope_ghz": (1.0, 1000.0)},
+            provenance={"recommendation": "ITU-R P.619-6", "attachment": "C",
+                        "implementation": "pyitu.p619.p619_gaseous_attenuation"},
+            warnings=("Gaseous attenuation only; free-space loss and other P.619 mechanisms are not included.",))
+
+    def evaluate_spectrum(self, *, profile: PropagationProfile, context: PropagationContext,
+                          frequency_hz, **link_inputs):
+        """Evaluate a frequency vector while sampling the profile only once."""
+        return self(profile=profile, context=context, frequency_hz=frequency_hz, **link_inputs)
+
+
+def make_pyitu_p619_gas_adapter(ray_provider: Callable[..., Mapping[str, Any]]):
+    """Create a study adapter for P.619-6 Attachment C gaseous attenuation."""
+    return PyITUP619GasAdapter(ray_provider)
