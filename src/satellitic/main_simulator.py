@@ -328,6 +328,19 @@ def main_simulator(
     rp.setdefault("write positions", True)
     rp.setdefault("write velocities", False)
     rp.setdefault("write masses", False)
+    # Absolute epoch is optional for purely dynamical/visual runs, but must be
+    # explicit before time-dependent Earth-fixed/geographic analysis is enabled.
+    epoch_tdb_jd = rp.get("epoch_tdb_jd")
+    if epoch_tdb_jd is not None:
+        epoch_tdb_jd = float(epoch_tdb_jd)
+        if not np.isfinite(epoch_tdb_jd):
+            raise ValueError("epoch_tdb_jd must be finite when supplied")
+        rp["epoch_tdb_jd"] = epoch_tdb_jd
+        rp["epoch_time_scale"] = str(rp.get("epoch_time_scale", "TDB")).upper()
+        if rp["epoch_time_scale"] != "TDB":
+            raise ValueError("epoch_tdb_jd is expressed in TDB; epoch_time_scale must be 'TDB'")
+    else:
+        rp.setdefault("epoch_time_scale", None)
     rp.setdefault("close range interactions", False)
     rp.setdefault("restitution", 1.0)
 
@@ -461,6 +474,9 @@ def main_simulator(
                 "time_unit": "s",
                 "initial_frame_label": "Before",
                 "frame_zero_is_initial_state": True,
+                "epoch_jd": rp.get("epoch_tdb_jd"),
+                "epoch_time_scale": rp.get("epoch_time_scale"),
+                "time_axis": "elapsed_from_initial_state",
             },
         )
 
