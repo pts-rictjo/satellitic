@@ -26,14 +26,18 @@ def _write_fixture(tmp_path, earth_offset=(1.2e5, -3.4e5, 5.6e5), dtype=np.float
         f.write(np.asarray([1, 3], dtype=np.uint8).tobytes())
         f.write(positions.astype(field_dtype).tobytes())
         f.write(np.zeros_like(positions, dtype=field_dtype).tobytes())
+    frame = {'origin_particle_index': -1, 'origin_particle_name': 'inertial_origin',
+             'origin_position_m': [0.0, 0.0, 0.0], 'origin_velocity_m_s': [0.0, 0.0, 0.0],
+             'axes': 'inertial_cartesian', 'domain_shape': 'unbounded', 'domain_parameters': None}
     meta = {
         'particle_count': 2,
         'particles': [{'index': 0, 'name': 'Earth'}, {'index': 1, 'name': 'SAT-1'}],
-        'position_unit': 'm'
+        'coordinate_frame': frame, 'position_unit': 'm', 'velocity_unit': 'm/s', 'time_unit': 's'
     }
     ledger = {
         'particle_count': 2,
-        'units': {'position': 'm'},
+        'coordinate_frame': frame, 'run_parameters': {'coordinate_frame': 'inertial'},
+        'units': {'position': 'm', 'velocity': 'm/s', 'time': 's'},
         'particles': [
             {'index': 0, 'name': 'Earth', 'type': 'Planet'},
             {'index': 1, 'name': 'SAT-1', 'type': 'Satellite'}
@@ -400,9 +404,16 @@ def _write_interleaved_population_fixture(tmp_path):
         {'index': 5, 'name': 'Mars', 'type': 'Planet', 'type_id': 1},
         {'index': 6, 'name': 'MARS-SAT', 'type': 'Satellite', 'type_id': 3},
     ]
-    (tmp_path / 'interleaved.meta.json').write_text(json.dumps({'particle_count': 7, 'particles': particles}))
+    frame = {'origin_particle_index': -1, 'origin_particle_name': 'inertial_origin',
+             'origin_position_m': [0.0, 0.0, 0.0], 'origin_velocity_m_s': [0.0, 0.0, 0.0],
+             'axes': 'inertial_cartesian', 'domain_shape': 'unbounded', 'domain_parameters': None}
+    (tmp_path / 'interleaved.meta.json').write_text(json.dumps({
+        'particle_count': 7, 'particles': particles, 'coordinate_frame': frame,
+        'position_unit': 'm', 'velocity_unit': 'm/s', 'time_unit': 's'}))
     ledger = {
-        'particle_count': 7, 'units': {'position': 'm'}, 'particles': particles,
+        'particle_count': 7, 'coordinate_frame': frame,
+        'run_parameters': {'coordinate_frame': 'inertial'},
+        'units': {'position': 'm', 'velocity': 'm/s', 'time': 's'}, 'particles': particles,
         'interaction_ledger': {'satellite_parent_links': [
             {'parent_name': 'Earth', 'parent_index': 0, 'satellite_indices': [1, 3, 4]},
             {'parent_name': 'Mars', 'parent_index': 5, 'satellite_indices': [6]},
