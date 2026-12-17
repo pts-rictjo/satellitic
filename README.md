@@ -247,4 +247,4 @@ The optional `pyitu` propagation extra provides terrain-diffraction physics. `sa
 
 ## Methodology audit
 
-The implementation findings, methodological alternatives, decisions and staged follow-up work are tracked in [`docs/METHODOLOGY_AUDIT_LOG.md`](docs/METHODOLOGY_AUDIT_LOG.md).
+The implementation findings, methodological alternatives, decisions and staged follow-up work are tracked in [`docs/METHODOLOGY_AUDIT_LOG.md`](doc/METHODOLOGY_AUDIT_LOG.md).
