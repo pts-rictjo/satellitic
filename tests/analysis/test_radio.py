@@ -139,3 +139,22 @@ def test_overlapping_bins_are_rejected_to_prevent_double_counting():
     ]}
     with pytest.raises(RadioError, match='must not overlap'):
         spectral_coupling_bins(tx, rx)
+
+
+def test_fixed_local_enu_receive_pointing_centres_antenna_pattern():
+    from satellitic.analysis.link_pipeline import _boresight_relative_enu_angles
+    az, el = _boresight_relative_enu_angles(
+        np.asarray([90.0, 0.0, 180.0]), np.asarray([10.0, 10.0, 10.0]),
+        {'type': 'fixed', 'frame': 'local_enu', 'azimuth_deg': 90.0, 'elevation_deg': 10.0},
+    )
+    assert az[0] == pytest.approx(0.0)
+    assert el[0] == pytest.approx(0.0)
+    assert az[1] < -80.0
+    assert az[2] > 80.0
+    assert el[1] == pytest.approx(el[2])
+
+
+def test_receive_pointing_rejects_unimplemented_models_explicitly():
+    from satellitic.analysis.link_pipeline import _boresight_relative_enu_angles, RadioLinkError
+    with pytest.raises(RadioLinkError, match='Only fixed antenna pointing'):
+        _boresight_relative_enu_angles(0.0, 10.0, {'type': 'random', 'frame': 'local_enu'})

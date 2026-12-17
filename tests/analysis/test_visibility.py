@@ -946,3 +946,38 @@ def test_radio_link_uses_batched_pyitu_adapter_for_spectral_mask(tmp_path):
         sorted([9.996e9 + 1e6*x for x in np.polynomial.legendre.leggauss(3)[0]]
                + [10.004e9 + 1e6*x for x in np.polynomial.legendre.leggauss(3)[0]])
     )
+
+
+def test_user_supplied_elevation_pfd_mask_bypasses_mask_assessment_and_is_reported(tmp_path):
+    from satellitic.analysis import RadioLinkAnalyzer, ElevationPFDMask
+    mask = ElevationPFDMask.from_config({"points": [
+        {"elevation_deg": 0, "pfd_dbw_m2_mhz": -130},
+        {"elevation_deg": 90, "pfd_dbw_m2_mhz": -110},
+    ]})
+    np.testing.assert_allclose(mask.evaluate([0, 45, 90]), [-130, -120, -110])
+
+    _, scenario_data, study_data = _write_fixture(tmp_path, dtype=np.float64)
+    scenario_data['simulation']['trajectory'] = str(tmp_path / 'mini.trj')
+    scenario_data['stations']['TX']['transmitter'].update({'power_dbw': 30.0})
+    scenario_data['links'] = [{
+        'id': 'masked-link', 'type': 'satellite_to_ground', 'role': 'interference',
+        'transmitter_station_id': 'TX', 'receiver_station_id': 'RX0',
+        'ground_point_ids': ['G0']
+    }]
+    study_data['protection'] = {'pfd_mask': {'points': [
+        {'elevation_deg': 0, 'pfd_dbw_m2_mhz': -180},
+        {'elevation_deg': 90, 'pfd_dbw_m2_mhz': -180},
+    ]}}
+    scenario = AnalysisScenario.from_json(scenario_data)
+    study = StudyRecipe.from_json(study_data)
+    analyzer = RadioLinkAnalyzer(scenario, study)
+    result = analyzer.run()
+    assert result['mask_assessment']['status'] == 'skipped_user_mask_supplied'
+    assert result['pfd_mask']['source'] == 'user_supplied'
+    batch = next(analyzer.iter_results())
+    assert np.isfinite(batch.received_power_dbw[0, 0, 0])
+    unmasked_study_data = dict(study_data)
+    unmasked_study_data.pop('protection')
+    unmasked = RadioLinkAnalyzer(scenario, StudyRecipe.from_json(unmasked_study_data))
+    unmasked_batch = next(unmasked.iter_results())
+    assert batch.received_power_dbw[0, 0, 0] < unmasked_batch.received_power_dbw[0, 0, 0]
