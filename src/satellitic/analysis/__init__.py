@@ -5,6 +5,7 @@ from .visibility import (
     VisibilityAnalyzer, VisibilityBatchResult, BaselineAnalyzer, BaselineBatchResult,
 )
 from .pointing import PointingSample, PointingError, resolve_pointing
+from .pointing_sweep import PointingSweepResult, PointingSweepError, sweep_receiver_pointing
 from .link_pipeline import RadioLinkAnalyzer, RadioLinkBatchResult, RadioLinkError
 from .pfd_mask import ElevationPFDMask, PFDMaskError
 from .statistics import TemporalStatisticsOperator, TemporalStatisticsResult, TemporalStatisticsError
@@ -38,6 +39,7 @@ __all__ = [
     'TrajectorySource', 'TrajectoryBatch', 'TrajectoryError',
     'VisibilityAnalyzer', 'VisibilityBatchResult', 'BaselineAnalyzer', 'BaselineBatchResult',
     'PointingSample', 'PointingError', 'resolve_pointing',
+    'PointingSweepResult', 'PointingSweepError', 'sweep_receiver_pointing',
     'RadioLinkAnalyzer', 'RadioLinkBatchResult', 'RadioLinkError',
     'ElevationPFDMask', 'PFDMaskError',
     'TemporalStatisticsOperator', 'TemporalStatisticsResult', 'TemporalStatisticsError',

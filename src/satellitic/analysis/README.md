@@ -441,6 +441,78 @@ not zero-loss fallbacks.
   criteria are not yet sampled/evaluated by this pipeline. It reports per-frame
   I/N and I/S arrays and aggregate descriptive statistics.
 
+### Deterministic FS receive-pointing sweep
+
+`pointing_sweep.py` provides a deterministic coarse azimuth/elevation sweep
+followed by local refinement. It is intended for FS victim orientation
+sensitivity and worst-case direction searches; it does not change visibility,
+Nco selection, natural PFD, or transmitter eligibility.
+
+```python
+from satellitic.analysis import sweep_receiver_pointing
+
+sweep = sweep_receiver_pointing(
+    fs_antenna_pattern,
+    incoming_azimuth_deg,       # (time, link), local ENU
+    incoming_elevation_deg,     # (time, link), local ENU
+    received_power_before_rx_gain_dbw,
+    azimuth_range_deg=(0, 360),
+    elevation_range_deg=(5, 90),
+    azimuth_step_deg=2,
+    elevation_step_deg=1,
+    objective_percentile=99.9,
+    refine_levels=2,
+)
+print(sweep.diagnostics)
+```
+
+The input power must be the received power before receive-antenna gain; NaN
+marks ineligible links. The operator applies the antenna pattern in a defined
+boresight-relative frame, sums simultaneous interferers in linear power, then
+scores the temporal percentile of the per-frame aggregate. The result retains
+all evaluated orientations and scores, plus the coarse grid. Use progressively
+finer coarse steps and compare results to establish angular convergence; local
+refinement is not a proof of a global optimum for a coarse or multimodal
+response. The same operator can now be enabled as an integrated `RadioLinkAnalyzer`
+second pass using `study.pointing_sweep`. The analyzer derives incoming local-ENU
+angles and post-propagation interference power before RX antenna gain from the
+actual trajectory/link pipeline, then evaluates the configured FS antenna pattern
+for each candidate boresight. It reports per-orientation I/N, the best orientation,
+the objective percentile, and batch time bounds. Example study configuration:
+
+```json
+{
+  "pointing_sweep": {
+    "enabled": true,
+    "azimuth_range_deg": [0, 360],
+    "elevation_range_deg": [5, 90],
+    "azimuth_step_deg": 2,
+    "elevation_step_deg": 1,
+    "objective_percentile": 100,
+    "refine_levels": 2,
+    "refine_factor": 5,
+    "top_k": 4
+  }
+}
+```
+
+The integrated `run()` sweep is evaluated over the complete trajectory, not
+as a collection of batch-local objectives. Stationary station antenna patterns
+and receiver noise are compiled once and accessed through station/ground-point
+lookups. Time-varying azimuth, elevation and pre-RX power are spooled to temporary
+binary files and accessed through read-only memory maps; the sweep evaluates
+these in `time_chunk_size` blocks (default 4096). This avoids retaining the full
+time × link arrays in RAM while preserving the exact full-trajectory temporal
+objective. Configure `temporary_directory` under `study.pointing_sweep` to select
+the scratch filesystem. Scratch disk use remains proportional to frames × links;
+the per-frame aggregate series remains proportional to frames. A supplied
+per-transmitter PFD mask is currently incompatible with the sweep and is rejected
+explicitly, because candidate-dependent mask clipping must be applied inside
+the orientation evaluation before the two operators can be combined. Nvis, Nco
+and natural PFD remain separate baseline outputs and are not changed by enabling
+the sweep. Local refinement is not a proof of a global optimum for a coarse or
+multimodal response.
+
 
 ## Compiled study execution layer (0.3.0)
 
@@ -605,3 +677,34 @@ input power. Wanted links are not capped. Results contain the exact mask and
 `mask_assessment.status = "skipped_user_mask_supplied"`. No population-growth
 scaling factor or X(N) rule is embedded. Without a supplied mask, this feature
 does not invent one; mask derivation remains a separate study step.
+
+### Full-trajectory FS receive-pointing objective
+
+When `study.pointing_sweep.enabled` is true, `RadioLinkAnalyzer.run()` performs
+one deterministic azimuth/elevation optimization over the complete trajectory,
+not a per-batch maximum. The default `objective_time_basis: "time"` uses the
+shared endpoint-duration weighted inverted-CDF percentile estimator and the
+study temporal gap policy. Set it to `"frame"` for an unweighted frame
+percentile. The selected orientation also reports the maximum sampled-frame
+interference and its trajectory timestamp. One-frame runs fall back to a frame
+objective because no temporal duration can be inferred.
+
+The current exact full-run implementation retains pre-receiver-gain link
+angles and powers across batches; memory scales with frames × ground points ×
+candidate satellites. It should not yet be treated as a bounded-memory option
+for multi-million-frame studies. The sweep remains independent of Nvis, Nco and
+natural PFD, and remains incompatible with the current per-transmitter PFD-mask
+operator pending candidate-dependent mask integration.
+
+### Performance profiling and candidate batching
+
+Set `study.performance.profiling: true` to include stage timings in the
+`RadioLinkAnalyzer.run()` result. Geometry, avoidance, antenna/spectral setup,
+propagation-adapter execution, link-budget arithmetic and aggregation are
+reported separately. See `docs/PERFORMANCE_PROFILE.md` for the stage definitions
+and the current NumPy optimization benchmark.
+
+The satellite-to-ground geometry stage is vectorized across ground points and
+candidate satellites. Full-trajectory receive-pointing candidate scoring uses
+bounded vectorized batches; tune `study.pointing_sweep.candidate_batch_size`
+(default 8) together with `time_chunk_size` to control temporary memory.

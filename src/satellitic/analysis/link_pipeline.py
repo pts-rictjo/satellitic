@@ -9,20 +9,25 @@ atmospheric data are silently replaced with zero attenuation.
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Any
+import tempfile
+from pathlib import Path
+from time import perf_counter
 import numpy as np
 
 from .trajectory import TrajectorySource
 from .visibility import _ground_body_fixed, _rotate_body_to_inertial
-from .radio import (RadioError, antenna_gain_dbi, ecef_los_to_az_el,
+from .radio import (RadioError, antenna_gain_dbi,
                     spectral_coupling_bins, free_space_path_loss_db,
                     thermal_noise_dbw, aggregate_interference_dbw,
-                    interference_ratios, db_to_linear, linear_to_db)
+                    interference_ratios, db_to_linear, linear_to_db,
+                    inertial_to_body_fixed, enu_basis)
 from .avoidance import angular_avoidance_keep_mask
 from .study import LinkGeometryBatch
 from .statistics import TemporalStatisticsOperator, TemporalStatisticsError
 from .protection import (resolve_acm_diagnostic, evaluate_acm_is_diagnostic,
                          ProtectionConfigurationError)
 from .pfd_mask import ElevationPFDMask, PFDMaskError
+from .pointing_sweep import sweep_receiver_pointing, PointingSweepError
 
 
 @dataclass(frozen=True)
@@ -44,6 +49,7 @@ class RadioLinkBatchResult:
     in_db: np.ndarray                   # (T,G)
     is_db: np.ndarray | None            # (T,G), when wanted signal configured
     diagnostics: dict[str, Any]
+    pointing_sweep: dict[str, Any] | None = None
 
 
 class RadioLinkError(ValueError):
@@ -139,6 +145,17 @@ class RadioLinkAnalyzer:
     def __init__(self, scenario, study, *, propagation_models: dict[str, Callable] | None = None):
         self.scenario, self.study = scenario, study
         self.propagation_models = propagation_models or {}
+        performance_cfg = study.raw.get('performance', {}) or {}
+        if not isinstance(performance_cfg, dict):
+            raise RadioLinkError('study.performance must be an object')
+        self.performance_profiling = bool(performance_cfg.get('profiling', False))
+        self.geometry_ground_chunk_size = performance_cfg.get('geometry_ground_chunk_size', 1)
+        if (isinstance(self.geometry_ground_chunk_size, bool) or
+                not isinstance(self.geometry_ground_chunk_size, int) or self.geometry_ground_chunk_size < 1):
+            raise RadioLinkError('study.performance.geometry_ground_chunk_size must be a positive integer')
+        self._profile_totals = {}
+        self._profile_calls = {}
+        self._profile_shapes = {}
         self.trajectory = TrajectorySource(scenario.trajectory_path, scenario.metadata_path,
                                            scenario.ledger_path, precision=study.execution_precision)
         self.execution_dtype = self.trajectory.execution_dtype
@@ -257,6 +274,22 @@ class RadioLinkAnalyzer:
         if ambiguous:
             raise RadioLinkError(f'Multiple receiver stations at one ground point cannot yet be aggregated as one victim: {ambiguous}')
         self.receiver_for_point = {i: next(iter(v)) for i,v in receiver_by_point.items()}
+        # Compile stationary receiver data once; the frame loop uses indexed lookups.
+        station_ids = sorted({entry[2] for entry in self._resolved} | {entry[3] for entry in self._resolved})
+        self._antenna_pattern_by_station = {
+            sid: _pattern(self.scenario.stations[sid], self.scenario) for sid in station_ids
+        }
+        self._pointing_pattern_by_receiver = {
+            rid: self._antenna_pattern_by_station[rid]
+            for rid in sorted(set(self.receiver_for_point.values()))
+        }
+        self._noise_dbw_by_point = np.full(len(self.scenario.ground_points), np.nan, dtype=np.float64)
+        for point_index, rid in self.receiver_for_point.items():
+            receiver_def = self.scenario.stations[rid].get('receiver', {})
+            if receiver_def:
+                self._noise_dbw_by_point[point_index] = thermal_noise_dbw(
+                    float(receiver_def.get('bandwidth_hz', 0.0)),
+                    noise_figure_db=float(receiver_def.get('noise_figure_db', 0.0)))
         try:
             receiver_definitions = [self.scenario.stations[rid].get('receiver', {})
                                     for rid in sorted(set(self.receiver_for_point.values()))]
@@ -292,9 +325,105 @@ class RadioLinkAnalyzer:
         self.read_indices = np.asarray(sorted(read), dtype=np.int64)
         self.local = {int(g): i for i,g in enumerate(self.read_indices)}
         self.planet_local = self.local[self.planet_index]
+        # Compile invariant trajectory and link lookups once, outside the batch
+        # stream. These are immutable for the lifetime of this analyzer.
+        self.candidate_local_indices = np.asarray(
+            [self.local[int(i)] for i in self.candidate_indices], dtype=np.int64)
+        self.gso_local_indices = np.asarray(
+            [self.local[int(i)] for i in self.gso_indices], dtype=np.int64)
+        point_allowed = np.asarray([p.allowed for p in scenario.ground_points], dtype=bool)
+        self._allowed_service_by_candidate = np.broadcast_to(
+            point_allowed[:, None], (len(scenario.ground_points), len(self.candidate_indices))
+        ).copy()
+        for candidate_column, global_index in enumerate(self.candidate_indices):
+            particle = self.trajectory.particles[int(global_index)]
+            satellite_name = str(particle.get('name', particle.get('id', '')))
+            permitted = scenario.satellite_allowed_ground_points.get(satellite_name)
+            if permitted is not None:
+                permitted_set = set(permitted)
+                self._allowed_service_by_candidate[:, candidate_column] &= np.asarray(
+                    [point.id in permitted_set for point in scenario.ground_points], dtype=bool)
+        self._candidate_lookup_by_link = {}
+        self._assigned_mask_by_link = {}
+        self._link_runtime_by_link = {}
+        self._receiver_pointing_by_station = {
+            rid: scenario.effective_pointing(rid, study)
+            for rid in sorted(set(self.receiver_for_point.values()))
+        }
+        for link_number, (link, indices, txid, rxid, tx, rx, point_idx) in enumerate(self._resolved):
+            link_key = id(link)
+            self._candidate_lookup_by_link[link_key] = np.searchsorted(
+                self.candidate_indices, indices).astype(np.int64)
+            assigned_mask = np.ones(indices.size, dtype=bool)
+            for column, global_index in enumerate(indices):
+                particle = self.trajectory.particles[int(global_index)]
+                satellite_name = str(particle.get('name', particle.get('id', '')))
+                assigned = scenario.satellite_station_assignments.get(satellite_name)
+                if assigned is not None and txid not in assigned:
+                    assigned_mask[column] = False
+            self._assigned_mask_by_link[link_key] = assigned_mask
+            link_id = str(link.get('id', f'link_{link_number}'))
+            prop_name = link.get('propagation_profile', link.get('propagation_model'))
+            if prop_name is None and link_id in self.propagation_models:
+                prop_name = link_id
+            adapter = (self.propagation_models.get(link_id, self.propagation_models.get(str(prop_name)))
+                       if prop_name else None)
+            try:
+                components = spectral_coupling_bins(
+                    tx, rx, quadrature_order=link.get('spectral_quadrature_order', 3))
+            except RadioError as exc:
+                raise RadioLinkError(f'Link {link_id!r} has invalid spectral configuration: {exc}') from exc
+            self._link_runtime_by_link[link_key] = {
+                'link_id': link_id, 'propagation_name': prop_name, 'adapter': adapter,
+                'components': components,
+                'frequencies_hz': np.asarray(
+                    [component['center_frequency_hz'] for component in components], dtype=np.float64),
+            }
         self.ground_body = _ground_body_fixed(scenario, dtype=self.execution_dtype)
         self.service_min = float((study.raw.get('visibility') or {}).get('service_elevation_min_deg', 0.0))
         self.visible_min = float((study.raw.get('visibility') or {}).get('victim_visibility_min_deg', 0.0))
+        sweep_cfg = study.raw.get('pointing_sweep', {}) or {}
+        if not isinstance(sweep_cfg, dict):
+            raise RadioLinkError('study.pointing_sweep must be an object')
+        self.pointing_sweep_config = dict(sweep_cfg)
+        self.pointing_sweep_enabled = bool(sweep_cfg.get('enabled', False))
+        if self.pointing_sweep_enabled:
+            if self.pfd_mask is not None:
+                raise RadioLinkError('pointing_sweep cannot yet be combined with study.protection.pfd_mask: the current mask is applied per transmitter after receive gain, so candidate-dependent mask clipping must be implemented before combining these operators')
+            for key in ('azimuth_range_deg', 'elevation_range_deg'):
+                if key in sweep_cfg and (not isinstance(sweep_cfg[key], (list, tuple)) or len(sweep_cfg[key]) != 2):
+                    raise RadioLinkError(f'study.pointing_sweep.{key} must contain [minimum, maximum]')
+            if not self.receiver_for_point:
+                raise RadioLinkError('pointing sweep requires at least one configured receiver')
+
+    def _profile_start(self):
+        return perf_counter() if self.performance_profiling else None
+
+    def _profile_end(self, stage: str, started, *, shape=None):
+        if started is None:
+            return
+        elapsed = perf_counter() - started
+        self._profile_totals[stage] = self._profile_totals.get(stage, 0.0) + elapsed
+        self._profile_calls[stage] = self._profile_calls.get(stage, 0) + 1
+        if shape is not None:
+            self._profile_shapes[stage] = shape
+
+    def _profile_report(self):
+        if not self.performance_profiling:
+            return None
+        total = sum(self._profile_totals.values())
+        stages = {}
+        for name, seconds in sorted(self._profile_totals.items()):
+            stages[name] = {
+                'seconds': float(seconds),
+                'calls': int(self._profile_calls.get(name, 0)),
+                'mean_seconds_per_call': float(seconds / max(self._profile_calls.get(name, 1), 1)),
+                'share_of_instrumented_stage_time': float(seconds / total) if total > 0 else None,
+                'last_shape': self._profile_shapes.get(name),
+            }
+        return {'enabled': True, 'clock': 'time.perf_counter',
+                'instrumented_stage_seconds': float(total), 'stages': stages,
+                'note': 'Stage timings are inclusive at their named boundaries; propagation adapter time is separated from geometry and link-budget arithmetic.'}
 
     def preflight_report(self):
         spectral_configuration = {}
@@ -334,57 +463,71 @@ class RadioLinkAnalyzer:
                 }),
                 'propagation_models_available': sorted(self.propagation_models),
             'acm_is_diagnostic': self.acm_is_config,
-                'geometry_model': 'spherical body, uniform rotation, inertial TRJ positions'}
+                'geometry_model': 'spherical body, uniform rotation, inertial TRJ positions',
+                'pointing_sweep': ({'enabled': True, **self.pointing_sweep_config,
+                    'power_reference': 'post-propagation, pre-receiver-antenna-gain interference power',
+                    'baseline_outputs_unchanged': ['Nvis', 'Nco', 'natural PFD']}
+                    if self.pointing_sweep_enabled else {'enabled': False})}
 
     def iter_results(self):
         for batch in self.trajectory.iter_batches(self.study.chunk_frames, particle_indices=self.read_indices):
+            ground_transform_started = self._profile_start()
             pos = np.asarray(batch.positions_m, dtype=np.float64)
             planet = pos[:, self.planet_local, :]
             times = batch.time_s
             ground = _rotate_body_to_inertial(self.ground_body, times, self.scenario.orientation, dtype=np.float64) + planet[:,None,:]
+            self._profile_end('geometry_ground_transform', ground_transform_started, shape=list(ground.shape))
+            geometry_links_started = self._profile_start()
             T, G = len(times), len(self.scenario.ground_points)
-            # This pipeline currently requires links to share one candidate ordering.
-            all_candidates = np.unique(np.concatenate([x[1] for x in self._resolved]))
-            local_candidates = np.asarray([self.local[int(i)] for i in all_candidates], dtype=np.int64)
-            sat_abs = pos[:, local_candidates, :]
+            # Candidate ordering and TRJ column lookup are compiled once in __init__.
+            all_candidates = self.candidate_indices
+            sat_abs = pos[:, self.candidate_local_indices, :]
             sat_rel = sat_abs - planet[:,None,:]
             sat_velocity = None
             if batch.velocities_m_s is not None:
-                sat_velocity = batch.velocities_m_s[:, local_candidates, :] - batch.velocities_m_s[:, self.planet_local, None, :]
-            gso_rel = (pos[:, [self.local[int(i)] for i in self.gso_indices], :] - planet[:,None,:]
+                sat_velocity = batch.velocities_m_s[:, self.candidate_local_indices, :] - batch.velocities_m_s[:, self.planet_local, None, :]
+            gso_rel = (pos[:, self.gso_local_indices, :] - planet[:,None,:]
                        if self.gso_indices.size else np.empty((T,0,3)))
             visible = np.zeros((T,G,len(all_candidates)), dtype=bool)
             service = np.zeros_like(visible)
-            allowed_service = np.broadcast_to(np.asarray([p.allowed for p in self.scenario.ground_points],dtype=bool)[:,None],(G,len(all_candidates))).copy()
-            for cj, global_idx in enumerate(all_candidates):
-                particle = self.trajectory.particles[int(global_idx)]
-                sat_name = str(particle.get('name', particle.get('id', '')))
-                permitted = self.scenario.satellite_allowed_ground_points.get(sat_name)
-                if permitted is not None:
-                    permitted_set=set(permitted)
-                    allowed_service[:,cj] &= np.asarray([p.id in permitted_set for p in self.scenario.ground_points],dtype=bool)
-            distance = np.zeros((T,G,len(all_candidates)), dtype=np.float64)
-            az = np.zeros_like(distance); el = np.zeros_like(distance)
-            los_sat_to_ground = np.zeros((T,G,len(all_candidates),3), dtype=np.float64)
-            for gi,pnt in enumerate(self.scenario.ground_points):
-                gp = ground[:,gi,:]
-                delta = gp[:,None,:] - sat_abs
-                d = np.linalg.norm(delta,axis=-1)
-                direction = delta / np.maximum(d[...,None],1e-30)
-                # Local ENU basis is rotated with the body; convert inertial LOS to body-fixed first.
-                from .radio import inertial_to_body_fixed
-                los_body = inertial_to_body_fixed(-direction, times, spin_axis_inertial=self.scenario.orientation.spin_axis_inertial,
+            allowed_service = self._allowed_service_by_candidate
+            # Vectorize over bounded ground-point blocks and all satellites.
+            # This avoids repeating a transform for every point while keeping
+            # temporary LOS arrays bounded independently of the full point set.
+            distance = np.empty((T, G, len(all_candidates)), dtype=np.float64)
+            az = np.empty_like(distance); el = np.empty_like(distance)
+            los_sat_to_ground = np.empty((T, G, len(all_candidates), 3), dtype=np.float64)
+            for ground_start in range(0, G, self.geometry_ground_chunk_size):
+                ground_stop = min(ground_start + self.geometry_ground_chunk_size, G)
+                ground_slice = slice(ground_start, ground_stop)
+                delta = ground[:, ground_slice, None, :] - sat_abs[:, None, :, :]
+                distance_block = np.linalg.norm(delta, axis=-1)
+                delta /= np.maximum(distance_block[..., None], 1e-30)
+                distance[:, ground_slice, :] = distance_block
+                los_sat_to_ground[:, ground_slice, :, :] = delta
+                # delta points satellite-to-ground; negate its ENU projections
+                # to obtain the incoming ground-to-satellite line of sight.
+                los_body = inertial_to_body_fixed(
+                    delta, times,
+                    spin_axis_inertial=self.scenario.orientation.spin_axis_inertial,
                     angular_rate_rad_s=self.scenario.orientation.angular_rate_rad_s,
                     prime_meridian_angle_rad=self.scenario.orientation.prime_meridian_angle_rad)
-                lon,lat = pnt.longitude_deg,pnt.latitude_deg
-                a,e = ecef_los_to_az_el(los_body, lon, lat)
-                # Elevation from spherical local vertical.
-                up = gp - planet; up /= np.maximum(np.linalg.norm(up,axis=-1,keepdims=True),1e-30)
-                elev = np.rad2deg(np.arcsin(np.clip(np.sum(-direction*up[:,None,:],axis=-1),-1,1)))
-                visible[:,gi,:] = elev >= self.visible_min
-                service[:,gi,:] = (elev >= self.service_min) & allowed_service[gi][None,:]
-                distance[:,gi,:] = d; az[:,gi,:] = a; el[:,gi,:] = elev
-                los_sat_to_ground[:,gi,:,:] = direction
+                block_points = self.scenario.ground_points[ground_start:ground_stop]
+                longitudes = np.asarray([p.longitude_deg for p in block_points], dtype=np.float64)
+                latitudes = np.asarray([p.latitude_deg for p in block_points], dtype=np.float64)
+                east, north, _ = enu_basis(longitudes, latitudes)
+                east_component = -np.sum(los_body * east[None, :, None, :], axis=-1)
+                north_component = -np.sum(los_body * north[None, :, None, :], axis=-1)
+                az[:, ground_slice, :] = np.mod(
+                    np.rad2deg(np.arctan2(east_component, north_component)), 360.0)
+                up_inertial = ground[:, ground_slice, :] - planet[:, None, :]
+                up_inertial /= np.maximum(np.linalg.norm(up_inertial, axis=-1, keepdims=True), 1e-30)
+                el[:, ground_slice, :] = np.rad2deg(np.arcsin(np.clip(
+                    np.sum(-delta * up_inertial[:, :, None, :], axis=-1), -1.0, 1.0)))
+            visible[:] = el >= self.visible_min
+            service[:] = ((el >= self.service_min) & allowed_service[None, :, :])
+            self._profile_end('geometry_satellite_ground_links', geometry_links_started, shape=[T, G, len(all_candidates)])
+            avoidance_started = self._profile_start()
             avoidance_mask = np.ones_like(visible)
             avoidance_backends = set()
             if self.avoidance:
@@ -395,6 +538,7 @@ class RadioLinkAnalyzer:
                     backend=str(self.avoidance.get('backend','auto')))
                 avoidance_backends.add(av.backend)
                 avoidance_mask = av.keep_mask
+            self._profile_end('avoidance', avoidance_started, shape=[T, G, len(all_candidates)])
             # Keep physical victim visibility separate from permission to serve
             # that victim. A transmitter serving another location can still
             # illuminate this receiver and contribute interference.
@@ -410,12 +554,13 @@ class RadioLinkAnalyzer:
             interference_radio_mask = np.zeros_like(visible)
             powers = np.full((T,G,len(all_candidates)), np.nan, dtype=np.float64)
             interference_powers = np.full_like(powers, np.nan)
+            interference_power_without_rx_gain = np.full_like(powers, np.nan)
             wanted_powers = np.full_like(powers, np.nan)
             roles = []
             propagation_records = []
             for link, indices, txid, rxid, tx, rx, point_idx in self._resolved:
-                pat_tx = _pattern(self.scenario.stations[txid], self.scenario); pat_rx = _pattern(self.scenario.stations[rxid], self.scenario)
-                cand_lookup = np.asarray([int(np.searchsorted(all_candidates, i)) for i in indices], dtype=np.int64)
+                pat_tx = self._antenna_pattern_by_station[txid]; pat_rx = self._antenna_pattern_by_station[rxid]
+                cand_lookup = self._candidate_lookup_by_link[id(link)]
                 for gi in point_idx:
                     point = self.scenario.ground_points[int(gi)]
                     # Radio link only applies to this receiver point and selected group.
@@ -424,11 +569,8 @@ class RadioLinkAnalyzer:
                         local_mask = wanted_base_eligible[:,gi,cand_lookup].copy()
                     else:
                         local_mask = interference_base_eligible[:,gi,cand_lookup].copy()
-                    for cj, global_idx in enumerate(indices):
-                        sat_name = str(self.trajectory.particles[int(global_idx)].get('name', self.trajectory.particles[int(global_idx)].get('id', '')))
-                        assigned = self.scenario.satellite_station_assignments.get(sat_name)
-                        if assigned is not None and txid not in assigned:
-                            local_mask[:,cj] = False
+                    local_mask &= self._assigned_mask_by_link[id(link)][None, :]
+                    antenna_started = self._profile_start()
                     txdir = los_sat_to_ground[:,gi,cand_lookup,:]
                     sat_position = sat_rel[:,cand_lookup,:]
                     # Use relative velocity to define along-track in the nadir frame.
@@ -436,27 +578,26 @@ class RadioLinkAnalyzer:
                     txaz,txel = _local_satellite_angles(txdir, sat_position, txvel)
                     txgain = antenna_gain_dbi(pat_tx, txaz, txel)
                     rx_az, rx_el = az[:,gi,cand_lookup], el[:,gi,cand_lookup]
-                    rx_pointing = self.scenario.effective_pointing(rxid, self.study)
+                    rx_pointing = self._receiver_pointing_by_station.get(rxid)
                     if rx_pointing is not None:
                         rx_az, rx_el = _boresight_relative_enu_angles(rx_az, rx_el, rx_pointing)
                     rxgain = antenna_gain_dbi(pat_rx, rx_az, rx_el)
-                    components = spectral_coupling_bins(
-                        tx, rx, quadrature_order=link.get('spectral_quadrature_order', 3))
+                    link_runtime = self._link_runtime_by_link[id(link)]
+                    components = link_runtime['components']
                     if not components:
+                        self._profile_end('antenna_and_spectral_setup', antenna_started, shape=[T, len(indices)])
                         continue
+                    self._profile_end('antenna_and_spectral_setup', antenna_started, shape=[T, len(indices)])
                     radio_mask[:,gi,cand_lookup] |= local_mask
                     if role == 'wanted':
                         wanted_radio_mask[:,gi,cand_lookup] |= local_mask
                     else:
                         interference_radio_mask[:,gi,cand_lookup] |= local_mask
-                    link_id = str(link.get('id', f'link_{self.links.index(link)}'))
-                    prop_name = link.get('propagation_profile', link.get('propagation_model'))
-                    if prop_name is None and link_id in self.propagation_models:
-                        prop_name = link_id  # study-level assignment resolved by StudyPlan
-                    adapter = None
+                    link_id = link_runtime['link_id']
+                    prop_name = link_runtime['propagation_name']
+                    adapter = link_runtime['adapter']
                     link_geometry = None
                     if prop_name:
-                        adapter = self.propagation_models.get(link_id, self.propagation_models.get(str(prop_name)))
                         if adapter is None:
                             raise RadioLinkError(f'Propagation model/profile {prop_name!r} for link {link_id!r} is not injected; refusing zero-loss fallback')
                         link_geometry = LinkGeometryBatch(
@@ -479,7 +620,8 @@ class RadioLinkAnalyzer:
                             valid_mask=local_mask,
                             satellite_velocity_relative_m_s=txvel,
                         )
-                    frequencies = np.asarray([c['center_frequency_hz'] for c in components], dtype=np.float64)
+                    frequencies = link_runtime['frequencies_hz']
+                    propagation_started = self._profile_start()
                     if adapter is None:
                         propagation_losses = [np.zeros((T, len(indices)), dtype=np.float64) for _ in components]
                     elif hasattr(adapter, 'evaluate_spectrum'):
@@ -570,6 +712,8 @@ class RadioLinkAnalyzer:
                                     'provenance': getattr(prop_result, 'provenance', {}),
                                     'warnings': list(getattr(prop_result, 'warnings', ())),
                                 })
+                    self._profile_end('propagation_adapter', propagation_started, shape=[T, len(indices), len(frequencies)])
+                    link_budget_started = self._profile_start()
                     # Integrate received power over spectral components in linear
                     # units. Every component gets its own propagation loss and
                     # free-space loss at its actual overlap frequency.
@@ -582,13 +726,21 @@ class RadioLinkAnalyzer:
                         else:
                             tx_power_dbw = float(tx.get('power_dbw', tx.get('eirp_dbw', 0.0)))
                             component_power_dbw = tx_power_dbw + 10*np.log10(float(component['power_fraction']))
-                        component_rx_dbw = (
-                            component_power_dbw + effective_tx_gain + rxgain
+                        propagation_and_path = (
                             - free_space_path_loss_db(distance[:,gi,cand_lookup], float(frequency))
                             - float(tx.get('loss_db',0.0)) - float(rx.get('loss_db',0.0))
                             - attenuation
                         )
+                        component_pre_rx_dbw = component_power_dbw + effective_tx_gain + propagation_and_path
+                        component_rx_dbw = component_pre_rx_dbw + rxgain
                         received_spectral_w += db_to_linear(component_rx_dbw)
+                        if role != 'wanted':
+                            pre_rx_component_w = db_to_linear(component_pre_rx_dbw)
+                            current_pre_rx = interference_power_without_rx_gain[:,gi,cand_lookup]
+                            current_pre_rx_w = np.where(np.isfinite(current_pre_rx), db_to_linear(np.nan_to_num(current_pre_rx, nan=-300.0)), 0.0)
+                            summed_pre_rx = linear_to_db(current_pre_rx_w + pre_rx_component_w)
+                            interference_power_without_rx_gain[:,gi,cand_lookup] = np.where(
+                                np.isfinite(current_pre_rx), summed_pre_rx, component_pre_rx_dbw)
                     pr = linear_to_db(received_spectral_w)
                     # A supplied elevation-dependent PFD mask is a hard cap on
                     # the received PFD at this victim location. Convert the
@@ -614,6 +766,8 @@ class RadioLinkAnalyzer:
                     target[:,gi,cand_lookup] = np.where(np.isfinite(existing),
                         linear_to_db(db_to_linear(np.nan_to_num(existing,nan=-300.0))+db_to_linear(np.nan_to_num(pr,nan=-300.0))),pr)
                     roles.append(str(link.get('role','interference')))
+                    self._profile_end('link_budget_and_power_accumulation', link_budget_started, shape=[T, len(indices)])
+            aggregation_started = self._profile_start()
             def aggregate_population(values):
                 valid_values = np.isfinite(values)
                 linear_values = np.where(valid_values, db_to_linear(np.nan_to_num(values,nan=-300.0)), 0.0)
@@ -624,18 +778,67 @@ class RadioLinkAnalyzer:
             all_linear = np.where(np.isfinite(interference_powers), db_to_linear(np.nan_to_num(interference_powers,nan=-300.0)), 0.0)
             all_linear += np.where(np.isfinite(wanted_powers), db_to_linear(np.nan_to_num(wanted_powers,nan=-300.0)), 0.0)
             powers = np.where(all_linear > 0, linear_to_db(all_linear), np.nan)
-            noise_values = []
-            for gi, point in enumerate(self.scenario.ground_points):
-                receiver_id = self.receiver_for_point.get(gi)
-                receiver_def = (self.scenario.stations[receiver_id].get('receiver', {})
-                                if receiver_id is not None else None)
-                if receiver_def:
-                    bw = float(receiver_def.get('bandwidth_hz', 0.0))
-                    nf = float(receiver_def.get('noise_figure_db', 0.0))
-                    noise_values.append(thermal_noise_dbw(bw, noise_figure_db=nf))
-                else:
-                    noise_values.append(np.nan)
-            noise = np.asarray(noise_values, dtype=np.float64)
+            noise = self._noise_dbw_by_point
+            self._profile_end('population_aggregation', aggregation_started, shape=[T, G, len(all_candidates)])
+            pointing_sweep_results = None
+            if self.pointing_sweep_enabled:
+                pointing_sweep_results = {}
+                cfg = self.pointing_sweep_config
+                for gi, receiver_id in self.receiver_for_point.items():
+                    rx_station = self.scenario.stations[receiver_id]
+                    rx_pattern = self._pointing_pattern_by_receiver[receiver_id]
+                    sweep_started = self._profile_start()
+                    try:
+                        sweep = sweep_receiver_pointing(
+                            rx_pattern, az[:,gi,:], el[:,gi,:],
+                            interference_power_without_rx_gain[:,gi,:],
+                            azimuth_range_deg=tuple(cfg.get('azimuth_range_deg', (0.0, 360.0))),
+                            elevation_range_deg=tuple(cfg.get('elevation_range_deg', (0.0, 90.0))),
+                            azimuth_step_deg=float(cfg.get('azimuth_step_deg', 5.0)),
+                            elevation_step_deg=float(cfg.get('elevation_step_deg', 2.0)),
+                            objective_percentile=float(cfg.get('objective_percentile', 100.0)),
+                            refine_levels=int(cfg.get('refine_levels', 2)),
+                            refine_factor=int(cfg.get('refine_factor', 5)),
+                            top_k=int(cfg.get('top_k', 4)), timestamps_s=times,
+                            objective_time_basis=str(cfg.get('objective_time_basis', 'time')),
+                            max_gap_s=self.statistics_max_gap_s,
+                            gap_factor=self.statistics_gap_factor,
+                            candidate_batch_size=int(cfg.get('candidate_batch_size', 8)))
+                    except PointingSweepError as exc:
+                        # No eligible interferers at a point is a valid no-interference outcome.
+                        if not np.any(np.isfinite(interference_power_without_rx_gain[:,gi,:])):
+                            pointing_sweep_results[str(self.scenario.ground_points[gi].id)] = {
+                                'status': 'no_eligible_interference', 'receiver_station_id': receiver_id,
+                                '_input_azimuth_deg': az[:,gi,:].copy(),
+                                '_input_elevation_deg': el[:,gi,:].copy(),
+                                '_input_pre_rx_power_dbw': interference_power_without_rx_gain[:,gi,:].copy(),
+                                '_input_noise_dbw': float(noise[gi])}
+                            continue
+                        raise RadioLinkError(f'Pointing sweep failed at ground point {self.scenario.ground_points[gi].id!r}: {exc}') from exc
+                    self._profile_end('pointing_sweep_batch', sweep_started, shape=list(az[:,gi,:].shape))
+                    sweep_noise = noise[gi]
+                    pointing_sweep_results[str(self.scenario.ground_points[gi].id)] = {
+                        'status': 'ok', 'receiver_station_id': receiver_id,
+                        'best_azimuth_deg': float(sweep.azimuth_deg[0]),
+                        'best_elevation_deg': float(sweep.elevation_deg[0]),
+                        'worst_case_interference_dbw': float(sweep.score_dbw[0]),
+                        'worst_case_in_db': float(sweep.score_dbw[0] - sweep_noise),
+                        'objective_percentile': sweep.objective_percentile,
+                        'objective_time_basis': sweep.diagnostics.get('objective_time_basis'),
+                        'worst_timestamp_s': sweep.diagnostics.get('worst_timestamp_s'),
+                        'worst_frame_interference_dbw': sweep.diagnostics.get('worst_frame_interference_dbw'),
+                        'temporal_statistics': sweep.diagnostics.get('temporal_statistics'),
+                        'candidate_count': int(sweep.diagnostics['candidate_count']),
+                        'evaluated_orientations': [
+                            {'azimuth_deg': float(a), 'elevation_deg': float(e), 'interference_dbw': float(v),
+                             'in_db': float(v - sweep_noise)}
+                            for a,e,v in zip(sweep.azimuth_deg, sweep.elevation_deg, sweep.score_dbw)],
+                        'diagnostics': sweep.diagnostics,
+                        '_input_azimuth_deg': az[:,gi,:].copy(),
+                        '_input_elevation_deg': el[:,gi,:].copy(),
+                        '_input_pre_rx_power_dbw': interference_power_without_rx_gain[:,gi,:].copy(),
+                        '_input_noise_dbw': float(sweep_noise),
+                    }
             in_db = interference_agg-noise[None,:]
             is_db = np.full_like(interference_agg, np.nan)
             wanted_valid = np.isfinite(wanted_agg)
@@ -652,18 +855,46 @@ class RadioLinkAnalyzer:
                  'propagation':propagation_records}
             if acm_diagnostic is not None:
                 batch_diagnostics['acm_is'] = acm_diagnostic
+            if pointing_sweep_results is not None:
+                batch_diagnostics['pointing_sweep'] = pointing_sweep_results
             yield RadioLinkBatchResult(batch.frame_start,times,all_candidates,tuple(str(x[0].get('id',i)) for i,x in enumerate(self._resolved)),
                 visible,service,avoidance_mask,radio_mask,wanted_radio_mask,interference_radio_mask,
-                powers,interference_agg,wanted_agg,noise,in_db,is_db,batch_diagnostics)
+                powers,interference_agg,wanted_agg,noise,in_db,is_db,batch_diagnostics,pointing_sweep_results)
 
     def run(self):
         # Retain only per-frame/per-observer summaries. The full T×G×S link
         # arrays remain available through iter_results(), but run() must not
         # keep every dense batch alive for long trajectories.
-        in_chunks=[]; is_chunks=[]; time_chunks=[]; acm_chunks=[]; frames=0; satellite_ids=set()
+        in_chunks=[]; is_chunks=[]; time_chunks=[]; acm_chunks=[]; sweep_chunks=[]; frames=0; satellite_ids=set()
+        sweep_tmp = (tempfile.TemporaryDirectory(prefix='satellitic-pointing-',
+            dir=self.pointing_sweep_config.get('temporary_directory'))
+            if self.pointing_sweep_enabled else None)
+        sweep_spools = {}
         for batch in self.iter_results():
             in_chunks.append(np.asarray(batch.in_db))
             is_chunks.append(np.asarray(batch.is_db))
+            if batch.pointing_sweep is not None:
+                compact_results = {}
+                for pid, item in batch.pointing_sweep.items():
+                    compact_results[pid] = {k: v for k, v in item.items() if not k.startswith('_input_')}
+                    arrays = (item['_input_azimuth_deg'], item['_input_elevation_deg'],
+                              item['_input_pre_rx_power_dbw'])
+                    spool = sweep_spools.get(pid)
+                    if spool is None:
+                        n_links = int(arrays[0].shape[1])
+                        paths = [Path(sweep_tmp.name) / f'{len(sweep_spools)}_{name}.f64'
+                                 for name in ('az', 'el', 'power')]
+                        spool = {'shape': (n_links,), 'paths': paths,
+                                 'handles': [path.open('wb') for path in paths],
+                                 'receiver_station_id': item['receiver_station_id'],
+                                 'noise_dbw': float(item['_input_noise_dbw'])}
+                        sweep_spools[pid] = spool
+                    if any(a.ndim != 2 or a.shape[1] != spool['shape'][0] for a in arrays):
+                        raise RadioLinkError(f'Pointing sweep link-axis changed between batches for {pid!r}')
+                    for handle, array in zip(spool['handles'], arrays):
+                        np.asarray(array, dtype=np.float64).tofile(handle)
+                sweep_chunks.append({'frame_start': int(batch.frame_start), 'time_start_s': float(batch.time_s[0]),
+                                    'time_end_s': float(batch.time_s[-1]), 'results': compact_results})
             if self.acm_is_config is not None:
                 acm_chunks.append({key: np.asarray(value) for key, value in batch.diagnostics['acm_is'].items()})
             time_chunks.append(np.asarray(batch.time_s, dtype=np.float64))
@@ -760,6 +991,94 @@ class RadioLinkAnalyzer:
                     'passed':None if not evaluable else exceed <= allowed})
             criteria.append({'id':criterion.get('id'),'metric':metric,'threshold_db':threshold,
                 'maximum_exceedance_percentage':allowed,'status':'evaluated','ground_points':point_results})
+        pointing_sweep_summary = None
+        if self.pointing_sweep_enabled:
+            pointing_sweep_summary = {
+                'method': 'deterministic coarse grid plus local refinement',
+                'objective_percentile': float(self.pointing_sweep_config.get('objective_percentile', 100.0)),
+                'time_basis': str(self.pointing_sweep_config.get('objective_time_basis', 'time')),
+                'aggregation_scope': 'full_trajectory',
+                'worst_result_by_ground_point': {},
+                'batch_results': []}
+            point_ids = sorted({pid for chunk in sweep_chunks for pid in chunk['results']})
+            for spool_item in sweep_spools.values():
+                for handle in spool_item['handles']:
+                    if not handle.closed:
+                        handle.flush()
+                        handle.close()
+            for pid in point_ids:
+                chunks = [chunk for chunk in sweep_chunks if pid in chunk['results']]
+                if not chunks or pid not in sweep_spools:
+                    pointing_sweep_summary['worst_result_by_ground_point'][pid] = {'status': 'no_eligible_interference'}
+                    continue
+                spool = sweep_spools[pid]
+                for handle in spool['handles']:
+                    if not handle.closed:
+                        handle.flush()
+                        handle.close()
+                receiver_id = spool['receiver_station_id']
+                n_links = spool['shape'][0]
+                expected_bytes = frames * n_links * np.dtype(np.float64).itemsize
+                if any(path.stat().st_size != expected_bytes for path in spool['paths']):
+                    raise RadioLinkError(f'Pointing sweep spool length mismatch for {pid!r}')
+                az_all, el_all, p_all = [np.memmap(path, dtype=np.float64, mode='r', shape=(frames, n_links))
+                                         for path in spool['paths']]
+                has_valid = any(np.any(np.isfinite(p_all[start:min(start + 4096, frames)]))
+                                for start in range(0, frames, 4096))
+                if not has_valid:
+                    pointing_sweep_summary['worst_result_by_ground_point'][pid] = {
+                        'status': 'no_eligible_interference', 'receiver_station_id': receiver_id}
+                    continue
+                rx_pattern = self._pointing_pattern_by_receiver[receiver_id]
+                global_sweep_started = self._profile_start()
+                try:
+                    global_sweep = sweep_receiver_pointing(
+                        rx_pattern, az_all, el_all, p_all,
+                        azimuth_range_deg=tuple(self.pointing_sweep_config.get('azimuth_range_deg', (0.0, 360.0))),
+                        elevation_range_deg=tuple(self.pointing_sweep_config.get('elevation_range_deg', (0.0, 90.0))),
+                        azimuth_step_deg=float(self.pointing_sweep_config.get('azimuth_step_deg', 5.0)),
+                        elevation_step_deg=float(self.pointing_sweep_config.get('elevation_step_deg', 2.0)),
+                        objective_percentile=float(self.pointing_sweep_config.get('objective_percentile', 100.0)),
+                        refine_levels=int(self.pointing_sweep_config.get('refine_levels', 2)),
+                        refine_factor=int(self.pointing_sweep_config.get('refine_factor', 5)),
+                        top_k=int(self.pointing_sweep_config.get('top_k', 4)),
+                        timestamps_s=timestamps,
+                        objective_time_basis=str(self.pointing_sweep_config.get('objective_time_basis', 'time')),
+                        max_gap_s=self.statistics_max_gap_s, gap_factor=self.statistics_gap_factor,
+                        time_chunk_size=int(self.pointing_sweep_config.get('time_chunk_size', 4096)),
+                        candidate_batch_size=int(self.pointing_sweep_config.get('candidate_batch_size', 8)))
+                except PointingSweepError as exc:
+                    raise RadioLinkError(f'Full-trajectory pointing sweep failed at {pid!r}: {exc}') from exc
+                self._profile_end('pointing_sweep_full_trajectory', global_sweep_started, shape=[frames, n_links])
+                noise_dbw = float(spool['noise_dbw'])
+                details = global_sweep.diagnostics
+                pointing_sweep_summary['worst_result_by_ground_point'][pid] = {
+                    'status': 'ok', 'receiver_station_id': receiver_id,
+                    'best_azimuth_deg': float(global_sweep.azimuth_deg[0]),
+                    'best_elevation_deg': float(global_sweep.elevation_deg[0]),
+                    'objective_interference_dbw': float(global_sweep.score_dbw[0]),
+                    'objective_in_db': float(global_sweep.score_dbw[0] - noise_dbw),
+                    'worst_frame_interference_dbw': details.get('worst_frame_interference_dbw'),
+                    'worst_frame_in_db': (None if details.get('worst_frame_interference_dbw') is None else float(details['worst_frame_interference_dbw'] - noise_dbw)),
+                    'worst_timestamp_s': details.get('worst_timestamp_s'),
+                    'worst_frame_index': details.get('worst_frame_index'),
+                    'objective_percentile': global_sweep.objective_percentile,
+                    'objective_time_basis': details.get('objective_time_basis'),
+                    'temporal_statistics': details.get('temporal_statistics'),
+                    'candidate_count': int(details['candidate_count']),
+                    'evaluated_orientations': [
+                        {'azimuth_deg': float(a), 'elevation_deg': float(e),
+                         'interference_dbw': float(v), 'in_db': float(v-noise_dbw)}
+                        for a,e,v in zip(global_sweep.azimuth_deg, global_sweep.elevation_deg, global_sweep.score_dbw)],
+                    'diagnostics': details}
+            # Keep compact batch metadata only; per-frame raw link arrays are not serialized.
+            # Compatibility alias retained for consumers of the previous batch summary.
+            pointing_sweep_summary['worst_batch_result_by_ground_point'] = dict(
+                pointing_sweep_summary['worst_result_by_ground_point'])
+            pointing_sweep_summary['batch_count'] = len(sweep_chunks)
+            pointing_sweep_summary['retained_input_note'] = 'Time-varying azimuth/elevation/pre-RX power are spooled to temporary float64 files and read through memory maps in time chunks; stationary receiver patterns and noise are compiled once and indexed by receiver/ground point.'
+            pointing_sweep_summary['storage'] = {'backend': 'temporary_memmap', 'time_chunk_size': int(self.pointing_sweep_config.get('time_chunk_size', 4096)), 'temporary_storage_bytes': int(sum(path.stat().st_size for spool in sweep_spools.values() for path in spool['paths']))}
+            sweep_tmp.cleanup()
         return {'status':'radio_link_analysis_complete','scenario':self.scenario.name,
             'trajectory':str(self.trajectory.path),'trajectory_storage_precision':self.trajectory.position_dtype.name,
             'execution_precision':self.trajectory.execution_precision,'frames':int(frames),
@@ -777,4 +1096,6 @@ class RadioLinkAnalyzer:
             'pfd_mask': None if self.pfd_mask is None else self.pfd_mask.to_manifest(),
             'mask_assessment': {'status': self.mask_assessment_status,
                                 'reason': ('A user-supplied mask was evaluated directly; mask derivation/assessment was bypassed.' if self.pfd_mask is not None else 'No user-supplied mask was provided.')},
-            'acm_is_diagnostic': acm_summary}
+            'acm_is_diagnostic': acm_summary,
+            'pointing_sweep': pointing_sweep_summary,
+            'performance_profile': self._profile_report()}
