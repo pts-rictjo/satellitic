@@ -59,3 +59,28 @@ Example:
   }
 }
 ```
+
+## Follow-up: stationary lookup and bounded-RAM full-trajectory pointing sweep
+
+- Compiled transmitter/receiver antenna patterns once per station and receiver
+  thermal-noise values once per ground point. Frame batches now use lookup
+  references instead of repeatedly resolving stationary configuration.
+- Replaced full-trajectory in-RAM concatenation of pointing inputs with
+  append-only temporary binary spools and read-only NumPy memory maps.
+- The full-trajectory sweep reads link arrays in configurable time chunks
+  (`study.pointing_sweep.time_chunk_size`, default 4096), preserving the exact
+  time-weighted objective and worst sampled timestamp.
+- `study.pointing_sweep.temporary_directory` optionally selects the scratch
+  filesystem. Scratch files are removed after the global sweep completes.
+- Added multi-batch integration coverage (three one-frame batches), scratch
+  cleanup verification, and direct equivalence testing of memory-backed and
+  memmap/chunked sweeps.
+- Focused validation: **72 passed, 14 skipped**; compileall passed.
+- Full pytest collection remains blocked by the pre-existing missing
+  `satellitic.gravity_validation` module imported by
+  `src/satellitic/validation/test_gravity_validation.py`.
+
+This reduces RAM growth from the full time × link matrix to chunk-sized
+link intermediates plus O(frames) aggregate/timestamp vectors. Scratch disk
+usage remains O(frames × links); this is exact disk-backed storage, not a
+histogram or percentile approximation.
