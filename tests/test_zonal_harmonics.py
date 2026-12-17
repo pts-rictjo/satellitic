@@ -126,3 +126,86 @@ def test_numpy_legacy_kernel_matches_jax_zonal_kernel():
         np.asarray(r), {key: np.asarray(value) for key, value in params.items()}
     )
     np.testing.assert_allclose(actual, expected, rtol=2e-13, atol=1e-16)
+
+
+def test_gravity_axis_defaults_to_spin_axis_and_can_be_overridden_independently():
+    spin = np.asarray([0.2, 0.3, 0.9327379053], dtype=float)
+    gravity = np.asarray([-0.4, 0.1, 0.9110433579], dtype=float)
+    built_default = build_simulation(
+        system_topology={"Earth": [0, [0, 0, 0], 5.972e24, R_EARTH, 1]},
+        celestial_constants={"Earth": {"J2": J2_EARTH, "spin_axis": spin.tolist()}},
+        satellite_topology={"Earth": {"test": [(500, 1, 2, 53, 0)]}},
+    )
+    from satellitic.main_simulator import _build_ledger
+    _build_ledger(built_default.run_system, {"mass_rule": "max", "mass_epsilon": 1e-12}, jnp)
+    default_params = build_params(built_default.run_system)
+    np.testing.assert_allclose(
+        np.asarray(default_params["planet_Jn_axis"])[0], spin / np.linalg.norm(spin)
+    )
+    assert built_default.celestial_constants["Earth"]["gravity_axis_source"] == "spin_axis"
+
+    built_override = build_simulation(
+        system_topology={"Earth": [0, [0, 0, 0], 5.972e24, R_EARTH, 1]},
+        celestial_constants={
+            "Earth": {
+                "J2": J2_EARTH,
+                "spin_axis": spin.tolist(),
+                "gravity_axis": gravity.tolist(),
+            }
+        },
+        satellite_topology={"Earth": {"test": [(500, 1, 2, 53, 0)]}},
+    )
+    _build_ledger(built_override.run_system, {"mass_rule": "max", "mass_epsilon": 1e-12}, jnp)
+    override_params = build_params(built_override.run_system)
+    np.testing.assert_allclose(
+        np.asarray(override_params["planet_Jn_axis"])[0], gravity / np.linalg.norm(gravity)
+    )
+    assert built_override.celestial_constants["Earth"]["gravity_axis_source"] == "explicit_vector"
+    np.testing.assert_allclose(
+        built_override.celestial_constants["Earth"]["spin_axis"], spin / np.linalg.norm(spin)
+    )
+
+
+def test_spin_axis_can_be_derived_from_pole_ra_dec_when_vector_is_absent():
+    built = build_simulation(
+        system_topology={"Earth": [0, [0, 0, 0], 5.972e24, R_EARTH, 1]},
+        celestial_constants={
+            "Earth": {
+                "J2": J2_EARTH,
+                "pole_ra_deg_j2000": 90.0,
+                "pole_dec_deg_j2000": 0.0,
+            }
+        },
+        satellite_topology={"Earth": {"test": [(500, 1, 2, 53, 0)]}},
+    )
+    np.testing.assert_allclose(
+        built.celestial_constants["Earth"]["spin_axis"], [0.0, 1.0, 0.0], atol=1e-15
+    )
+    np.testing.assert_allclose(
+        built.celestial_constants["Earth"]["gravity_axis"], [0.0, 1.0, 0.0], atol=1e-15
+    )
+
+
+def test_main_simulator_entry_point_records_independent_gravity_axis(tmp_path):
+    from satellitic.main_simulator import main_simulator
+
+    spin = [0.0, 0.0, 1.0]
+    gravity = [0.0, 1.0, 0.0]
+    result = main_simulator(
+        system_topology={"Earth": [0, [0.0, 0.0, 0.0], 5.972e24, R_EARTH, 1]},
+        celestial_constants={
+            "Earth": {
+                "J2": J2_EARTH,
+                "spin_axis": spin,
+                "gravity_axis": gravity,
+            }
+        },
+        satellite_topology={"Earth": {"test": [(500, 1, 2, 53, 0)]}},
+        run_parameters={"Nframes": 0, "steps_per_frame": 1},
+        ledger_filename=str(tmp_path / "override.ledger.json"),
+        return_details=True,
+    )
+    resolved = result["built_simulation"].celestial_constants["Earth"]
+    np.testing.assert_allclose(resolved["spin_axis"], spin)
+    np.testing.assert_allclose(resolved["gravity_axis"], gravity)
+    assert resolved["gravity_axis_source"] == "explicit_vector"
