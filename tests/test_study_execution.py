@@ -254,3 +254,68 @@ def test_pyitu_p619_gaseous_adapter_scalar_and_spectrum(tmp_path):
     assert len(spectrum) == 2
     assert spectrum[0].attenuation_db.shape == (2, 2)
     assert spectrum[0].components_db["gaseous"].shape == (2, 2)
+
+
+def test_pyitu_terrain_diffraction_adapter_delta_bullington_contract_and_spectrum():
+    import numpy as np
+    from satellitic.analysis import (PropagationProfile, PropagationContext,
+        make_pyitu_terrain_diffraction_adapter)
+
+    distance = np.linspace(0.0, 50.0, 251)
+    terrain = np.full_like(distance, 100.0)
+    terrain += 60.0*np.exp(-0.5*((distance-25.0)/0.7)**2)
+
+    def provider(**kwargs):
+        return {"profile_distance_km": distance,
+                "terrain_height_m_amsl": terrain,
+                "tx_antenna_height_agl_m": 30.0,
+                "rx_antenna_height_agl_m": 30.0,
+                "data_quality": {"dem_resolution_m": 30.0, "vertical_datum": "EGM2008"}}
+
+    profile = PropagationProfile(id="terrain", model="itu-r-p.526-16-delta-bullington", edition="16")
+    adapter = make_pyitu_terrain_diffraction_adapter(provider)
+    context = PropagationContext({"terrain": profile}, {"terrain": adapter})
+    result = context.adapters["terrain"](frequency_hz=1e9)
+    assert np.isfinite(float(result.attenuation_db))
+    assert result.terrain_diffraction["contract_version"] == "1.0"
+    assert result.terrain_diffraction["mechanism"] == "general_terrestrial_delta_bullington"
+    assert result.terrain_diffraction["data_quality"]["dem_resolution_m"] == 30.0
+    spectrum = context.adapters["terrain"].evaluate_spectrum([1e9, 2e9])
+    assert len(spectrum) == 2
+    assert all(r.terrain_diffraction["contract_version"] == "1.0" for r in spectrum)
+    assert [r.terrain_diffraction["frequency_ghz"] for r in spectrum] == [1.0, 2.0]
+    assert all(np.isfinite(float(r.attenuation_db)) for r in spectrum)
+
+
+def test_pyitu_terrain_diffraction_adapter_negative_elevation_is_explicit():
+    import numpy as np
+    import pytest
+    from satellitic.analysis import (PropagationProfile, PropagationContext,
+        make_pyitu_terrain_diffraction_adapter, StudyPlanError)
+
+    distance = np.linspace(0.0, 12.0, 121)
+    ray = 0.20 - 0.00055*distance + 0.000015*distance**2
+    terrain = ray*1000.0 - 20.0
+    terrain[(distance >= 4.0) & (distance <= 5.0)] += 75.0
+
+    def provider(**kwargs):
+        return {"terrain_distance_km": distance,
+                "terrain_height_m_amsl": terrain,
+                "ray_height_km_amsl": ray,
+                "apparent_elevation_deg": -0.5,
+                "slant_path_length_km": 1500.0}
+
+    profile = PropagationProfile(id="slant", model="itu-r-p.619-6-p.526-16-slant-path-diffraction",
+                                 edition="P.619-6/P.526-16")
+    context = PropagationContext({"slant": profile},
+                                 {"slant": make_pyitu_terrain_diffraction_adapter(provider)})
+    with pytest.raises(StudyPlanError, match="allow_negative_elevation"):
+        context.adapters["slant"](frequency_hz=20e9)
+
+    enabled = PropagationProfile(id="slant", model=profile.model, edition=profile.edition,
+                                 parameters={"allow_negative_elevation": True})
+    context = PropagationContext({"slant": enabled},
+                                 {"slant": make_pyitu_terrain_diffraction_adapter(provider)})
+    result = context.adapters["slant"](frequency_hz=20e9)
+    assert result.terrain_diffraction["contract_version"] == "1.0"
+    assert result.terrain_diffraction["geometry"]["apparent_elevation_deg"] == -0.5
