@@ -248,3 +248,23 @@ The optional `pyitu` propagation extra provides terrain-diffraction physics. `sa
 ## Methodology audit
 
 The implementation findings, methodological alternatives, decisions and staged follow-up work are tracked in [`docs/METHODOLOGY_AUDIT_LOG.md`](docs/METHODOLOGY_AUDIT_LOG.md). The field-by-field JSON parameter trace is documented in [`docs/PARAMETER_DATA_FLOW_AUDIT.md`](docs/PARAMETER_DATA_FLOW_AUDIT.md).
+
+
+### Frame epoch and body orientation
+
+For geographic/body-fixed radio-link analysis, pass `epoch_tdb_jd` in `run_parameters` to `main_simulator`; it is recorded as the absolute epo
+ch of frame zero. The analysis adapter requires an explicit body orientation model (inertial pole, inertial prime-meridian zero direction, fra
+me-zero prime-meridian angle, signed spin rate, reference epoch and time scale). It fails closed if epoch metadata is absent or inconsistent. 
+See `docs/FRAME_UNIT_ADAPTER_AUDIT.md`.
+
+#### IAU Earth orientation and station-local geometry
+
+For Earth-fixed radio geometry, install the optional ERFA backend with
+`pip install satellitic[earth-orientation]`. The
+`Iau2006EarthOrientationProvider` applies the IAU 2006/2000A celestial-to-ITRF
+rotation and requires explicit frame-zero TDB, TT and UT1 epochs plus polar
+motion (`xp`, `yp`). The TDB epoch is checked against trajectory metadata;
+TDB-to-TT/UT1 conversion and IERS EOP acquisition remain explicit caller
+responsibilities. WGS-84 station ECEF and local ENU helpers are available in
+`analysis.earth_orientation`. See `docs/FRAME_UNIT_ADAPTER_AUDIT.md` for the
+input contract and limitations.
