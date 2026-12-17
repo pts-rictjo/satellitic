@@ -708,3 +708,26 @@ The satellite-to-ground geometry stage is vectorized across ground points and
 candidate satellites. Full-trajectory receive-pointing candidate scoring uses
 bounded vectorized batches; tune `study.pointing_sweep.candidate_batch_size`
 (default 8) together with `time_chunk_size` to control temporary memory.
+
+## Trajectory coordinate-frame adapter
+
+`TrajectoryFrameAdapter` validates the frame declaration in the metadata and
+ledger before analysis consumes trajectory vectors. It recognizes the
+`main_simulator` modes `ssb_icrf`, `inertial`, `barycentric`, and
+`most_massive`; unknown or missing declarations emit a `RuntimeWarning` and
+fail closed when a coordinate conversion is attempted. Metadata/ledger frame
+conflicts and non-SI units are errors; no implicit unit conversion is made.
+
+The adapter converts selected global TRJ particle columns from the source
+inertial frame to a target-body-centred inertial frame by subtracting that
+body's position and velocity at each frame. It preserves the inertial axes.
+A further body-fixed rotation is only available when the caller supplies an
+explicit orientation model (inertial spin axis, angular rate, and optional
+prime-meridian angle). It does not infer a geographic orientation from a
+spin-axis vector alone.
+
+Trajectory positions, velocities, and frame times are SI (`m`, `m/s`, `s`).
+The current TRJ batch time axis is elapsed simulation time from frame zero;
+it is not an absolute UTC/TDB epoch. Earth-fixed station geometry and
+weather-time alignment therefore still require a separately declared epoch,
+time scale, and orientation model.

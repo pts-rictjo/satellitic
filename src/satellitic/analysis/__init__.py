@@ -1,6 +1,7 @@
 """Scenario-driven analysis tools; no SGP4/TLE dependency in this package."""
 from .scenario import AnalysisScenario, StudyRecipe, ScenarioError
 from .trajectory import TrajectorySource, TrajectoryBatch, TrajectoryError
+from .frames import TrajectoryFrameAdapter, FrameDescription, FrameAdapterError
 from .visibility import (
     VisibilityAnalyzer, VisibilityBatchResult, BaselineAnalyzer, BaselineBatchResult,
 )
@@ -37,6 +38,7 @@ from .radio import (
 __all__ = [
     'AnalysisScenario', 'StudyRecipe', 'ScenarioError',
     'TrajectorySource', 'TrajectoryBatch', 'TrajectoryError',
+    'TrajectoryFrameAdapter', 'FrameDescription', 'FrameAdapterError',
     'VisibilityAnalyzer', 'VisibilityBatchResult', 'BaselineAnalyzer', 'BaselineBatchResult',
     'PointingSample', 'PointingError', 'resolve_pointing',
     'PointingSweepResult', 'PointingSweepError', 'sweep_receiver_pointing',

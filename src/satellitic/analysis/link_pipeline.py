@@ -15,6 +15,7 @@ from time import perf_counter
 import numpy as np
 
 from .trajectory import TrajectorySource
+from .frames import TrajectoryFrameAdapter, FrameAdapterError
 from .visibility import _ground_body_fixed, _rotate_body_to_inertial
 from .radio import (RadioError, antenna_gain_dbi,
                     spectral_coupling_bins, free_space_path_loss_db,
@@ -158,6 +159,11 @@ class RadioLinkAnalyzer:
         self._profile_shapes = {}
         self.trajectory = TrajectorySource(scenario.trajectory_path, scenario.metadata_path,
                                            scenario.ledger_path, precision=study.execution_precision)
+        try:
+            self.frame_adapter = TrajectoryFrameAdapter(self.trajectory)
+            self.frame_adapter.assert_radio_link_compatible()
+        except FrameAdapterError as exc:
+            raise RadioLinkError(f"Trajectory frame/unit validation failed: {exc}") from exc
         self.execution_dtype = self.trajectory.execution_dtype
         self.planet_index = self.trajectory.primary_body_index(scenario.primary_body)
         self.links = tuple(scenario.links)
@@ -473,21 +479,29 @@ class RadioLinkAnalyzer:
         for batch in self.trajectory.iter_batches(self.study.chunk_frames, particle_indices=self.read_indices):
             ground_transform_started = self._profile_start()
             pos = np.asarray(batch.positions_m, dtype=np.float64)
+            vel = None if batch.velocities_m_s is None else np.asarray(batch.velocities_m_s, dtype=np.float64)
+            try:
+                relative_pos, relative_vel = self.frame_adapter.body_centred_inertial(
+                    pos, vel, batch.particle_indices, self.planet_index)
+            except FrameAdapterError as exc:
+                raise RadioLinkError(f"Cannot resolve target-body inertial coordinates: {exc}") from exc
             planet = pos[:, self.planet_local, :]
             times = batch.time_s
-            ground = _rotate_body_to_inertial(self.ground_body, times, self.scenario.orientation, dtype=np.float64) + planet[:,None,:]
+            ground_offset = _rotate_body_to_inertial(
+                self.ground_body, times, self.scenario.orientation, dtype=np.float64)
+            ground = ground_offset + planet[:,None,:]
             self._profile_end('geometry_ground_transform', ground_transform_started, shape=list(ground.shape))
             geometry_links_started = self._profile_start()
             T, G = len(times), len(self.scenario.ground_points)
             # Candidate ordering and TRJ column lookup are compiled once in __init__.
             all_candidates = self.candidate_indices
-            sat_abs = pos[:, self.candidate_local_indices, :]
-            sat_rel = sat_abs - planet[:,None,:]
-            sat_velocity = None
-            if batch.velocities_m_s is not None:
-                sat_velocity = batch.velocities_m_s[:, self.candidate_local_indices, :] - batch.velocities_m_s[:, self.planet_local, None, :]
-            gso_rel = (pos[:, self.gso_local_indices, :] - planet[:,None,:]
+            sat_rel = relative_pos[:, self.candidate_local_indices, :]
+            sat_abs = planet[:, None, :] + sat_rel
+            sat_velocity = (None if relative_vel is None else
+                            relative_vel[:, self.candidate_local_indices, :])
+            gso_rel = (relative_pos[:, self.gso_local_indices, :]
                        if self.gso_indices.size else np.empty((T,0,3)))
+            gso_abs = planet[:, None, :] + gso_rel
             visible = np.zeros((T,G,len(all_candidates)), dtype=bool)
             service = np.zeros_like(visible)
             allowed_service = self._allowed_service_by_candidate
@@ -500,7 +514,7 @@ class RadioLinkAnalyzer:
             for ground_start in range(0, G, self.geometry_ground_chunk_size):
                 ground_stop = min(ground_start + self.geometry_ground_chunk_size, G)
                 ground_slice = slice(ground_start, ground_stop)
-                delta = ground[:, ground_slice, None, :] - sat_abs[:, None, :, :]
+                delta = ground_offset[:, ground_slice, None, :] - sat_rel[:, None, :, :]
                 distance_block = np.linalg.norm(delta, axis=-1)
                 delta /= np.maximum(distance_block[..., None], 1e-30)
                 distance[:, ground_slice, :] = distance_block
@@ -520,7 +534,7 @@ class RadioLinkAnalyzer:
                 north_component = -np.sum(los_body * north[None, :, None, :], axis=-1)
                 az[:, ground_slice, :] = np.mod(
                     np.rad2deg(np.arctan2(east_component, north_component)), 360.0)
-                up_inertial = ground[:, ground_slice, :] - planet[:, None, :]
+                up_inertial = ground_offset[:, ground_slice, :]
                 up_inertial /= np.maximum(np.linalg.norm(up_inertial, axis=-1, keepdims=True), 1e-30)
                 el[:, ground_slice, :] = np.rad2deg(np.arcsin(np.clip(
                     np.sum(-delta * up_inertial[:, :, None, :], axis=-1), -1.0, 1.0)))
@@ -532,7 +546,6 @@ class RadioLinkAnalyzer:
             avoidance_backends = set()
             if self.avoidance:
                 angle = float(self.avoidance['angle_deg'])
-                gso_abs = gso_rel + planet[:,None,:]
                 av = angular_avoidance_keep_mask(sat_abs, gso_abs, ground, angle,
                     candidate_chunk_size=int(self.avoidance.get('candidate_chunk_size',8192)),
                     backend=str(self.avoidance.get('backend','auto')))
