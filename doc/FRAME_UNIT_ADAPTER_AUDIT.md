@@ -92,3 +92,66 @@ The supplied six-frame, 11,083-particle TRJX v3 trajectory was opened through
 - `VisibilityAnalyzer` and baseline-only paths have not yet been refactored to
   require this adapter. This change gates the radio-link pipeline specifically.
 - No P.619/P.452 numerical propagation changes were made here.
+
+## Epoch and orientation contract extension (0.3.15)
+
+### Simulator output
+
+`main_simulator` now accepts optional `run_parameters` fields:
+
+```python
+run_parameters={
+    "dt": 10.0,
+    "Nframes": 5,
+    "steps_per_frame": 100,
+    "write positions": True,
+    "write velocities": True,
+    "epoch_tdb_jd": 2460000.5,
+    "epoch_time_scale": "TDB",
+}
+```
+
+The epoch is the absolute epoch of frame zero (the initial state), not the wall-clock
+creation time and not the ledger's `created_utc`. When supplied, it is written to
+both trajectory metadata (`epoch_jd`, `epoch_time_scale`) and ledger run parameters
+(`epoch_tdb_jd`, `epoch_time_scale`). The trajectory time coordinate remains elapsed
+seconds from frame zero (`time_axis: elapsed_from_initial_state`). No epoch is
+invented when the caller omits it.
+
+### Body-fixed orientation
+
+Body-centred inertial vectors are obtained by subtracting the target body's
+position/velocity at each frame. To rotate those vectors into a body-fixed frame,
+the caller must supply an explicit orientation model containing:
+
+- `spin_axis_inertial`: unit pole vector expressed in the trajectory inertial axes;
+- `prime_meridian_reference_inertial`: inertial vector defining the zero-angle prime-meridian direction (not parallel to the pole);
+- `prime_meridian_angle_rad`: prime-meridian angle at frame-zero epoch;
+- `angular_rate_rad_s`: signed rotation rate;
+- `reference_epoch_jd`: must equal the trajectory frame-zero epoch;
+- `reference_epoch_time_scale`: must match the trajectory epoch time scale.
+
+The adapter constructs an explicit orthonormal body-fixed triad from the pole and
+prime-meridian reference direction. It rejects missing epochs, unsupported time
+scales, mismatched epochs, invalid pole vectors and a degenerate prime-meridian
+reference. It does not silently convert UTC/TT/TDB or infer the pole
+from a particle's orbital plane. A full IAU body-orientation provider (including
+precession/nutation or pole/prime-meridian time dependence where required) remains
+a separate implementation. The simple constant-spin model is appropriate only
+when its assumptions and provenance are explicitly accepted by the study.
+
+### Interpretation of satviz
+
+The user's satviz rendering is useful independent evidence that the integrated
+trajectories exhibit coherent orbital structure (latitude-dependent density bands
+and polar-orbit convergence patterns). This supports the correctness of the
+simulated orbital population and the trajectory's spatial evolution. It does not
+independently establish the inertial-to-Earth-fixed prime-meridian orientation,
+absolute epoch/time-scale mapping, or geographic azimuth convention. Those remain
+separate adapter acceptance checks.
+
+### Verification
+
+Focused frame/radio/visibility/atmospheric-ray tests: 61 passed, 13 skipped.
+The skipped tests remain skipped by their existing test conditions. This is a
+focused result, not a claim that the complete repository suite passes.

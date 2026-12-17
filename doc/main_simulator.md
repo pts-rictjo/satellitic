@@ -130,10 +130,26 @@ rather than silently ignored.
 
 ## Coordinate frame and domain
 
-The main simulator selects the most massive particle as the origin object.
-At the initial epoch, its position and velocity are subtracted from all
-particles. This is a single Galilean transformation: axes remain inertial
-and the system is not continuously recentered.
+`coordinate_frame` selects one of four inertial Cartesian conventions:
+
+- `barycentric` (default): preserve particle positions and subtract the
+  full-system centre-of-mass velocity. This is the legacy implementation;
+  it is not a full position-and-velocity recentering.
+- `most_massive`: subtract the most massive particle's initial position and
+  velocity from all particles.
+- `inertial`: preserve positions and velocities in the supplied inertial
+  origin/axes.
+- `ssb_icrf`: strict no-transform mode for input state vectors already in the
+  Solar-System-Barycentric ICRF frame (e.g. imported ephemerides).
+
+These are one-time Galilean frame choices. Axes remain inertial and the
+system is not continuously recentered or rotated. The selected frame's origin
+and axes are recorded in the metadata and ledger; the ledger also records the
+selected `run_parameters.coordinate_frame`. Trajectory SI units are metres,
+metres per second, kilograms, and seconds. A simulator inertial frame is not
+itself an Earth-fixed/geodetic frame: analysis must subtract the target body's
+state and apply an explicitly defined body-orientation transform before using
+geographic station coordinates.
 
 The optional `domain` describes a geometric simulation domain. It does not
 change the force law or impose a gravitational cutoff.
