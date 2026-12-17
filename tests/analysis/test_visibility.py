@@ -981,3 +981,97 @@ def test_user_supplied_elevation_pfd_mask_bypasses_mask_assessment_and_is_report
     unmasked = RadioLinkAnalyzer(scenario, StudyRecipe.from_json(unmasked_study_data))
     unmasked_batch = next(unmasked.iter_results())
     assert batch.received_power_dbw[0, 0, 0] < unmasked_batch.received_power_dbw[0, 0, 0]
+
+
+def test_radio_link_pipeline_integrates_deterministic_receiver_pointing_sweep(tmp_path):
+    from satellitic.analysis import RadioLinkAnalyzer
+    _, scenario_data, study_data = _write_fixture(tmp_path, dtype=np.float64)
+    scenario_data['simulation']['trajectory'] = str(tmp_path / 'mini.trj')
+    # Three frames with one-frame chunks exercise append order across spool files.
+    earth = np.asarray([1.2e5, -3.4e5, 5.6e5], dtype='<f8')
+    satellite = earth + np.asarray([6378137.0 + 600e3, 0.0, 0.0], dtype='<f8')
+    positions = np.tile(np.stack([earth, satellite])[None, :, :], (3, 1, 1))
+    flags = 1 | 2 | (1 << 5)
+    with (tmp_path / 'mini.trj').open('wb') as trajectory_file:
+        trajectory_file.write(b'TRJX')
+        trajectory_file.write(struct.pack('<iiiid', 3, flags, 2, 3, 10.0))
+        trajectory_file.write(np.asarray([1, 3], dtype=np.uint8).tobytes())
+        trajectory_file.write(positions.tobytes())
+        trajectory_file.write(np.zeros_like(positions).tobytes())
+    scenario_data['stations']['TX']['transmitter'].update({'power_dbw': 30.0})
+    scenario_data['stations']['RX0']['antenna'] = {
+        'pattern': {'type': 'constant', 'gain_dbi': 0.0}}
+    scenario_data['links'] = [{
+        'id': 'interferer', 'type': 'satellite_to_ground', 'role': 'interference',
+        'transmitter_station_id': 'TX', 'receiver_station_id': 'RX0', 'ground_point_ids': ['G0']}]
+    scenario = AnalysisScenario.from_json(scenario_data)
+    scratch = tmp_path / 'pointing-scratch'
+    scratch.mkdir()
+    study_data['pointing_sweep'] = {
+        'enabled': True, 'azimuth_range_deg': [0.0, 360.0],
+        'elevation_range_deg': [0.0, 90.0], 'azimuth_step_deg': 90.0,
+        'elevation_step_deg': 45.0, 'objective_percentile': 100.0,
+        'refine_levels': 0, 'time_chunk_size': 1,
+        'temporary_directory': str(scratch)}
+    study = StudyRecipe.from_json(study_data)
+    analyzer = RadioLinkAnalyzer(scenario, study)
+    batch = next(analyzer.iter_results())
+    assert batch.pointing_sweep is not None
+    result = batch.pointing_sweep['G0']
+    assert result['status'] == 'ok'
+    assert result['worst_case_in_db'] == pytest.approx(batch.in_db[0, 0])
+    assert result['objective_percentile'] == 100.0
+    assert len(result['evaluated_orientations']) == 12
+    summary = analyzer.run()
+    assert summary['pointing_sweep']['worst_batch_result_by_ground_point']['G0']['status'] == 'ok'
+    assert summary['pointing_sweep']['storage']['backend'] == 'temporary_memmap'
+    assert summary['pointing_sweep']['storage']['temporary_storage_bytes'] > 0
+    assert summary['frames'] == 3
+    assert summary['pointing_sweep']['batch_count'] == 3
+    assert list(scratch.iterdir()) == []  # scratch files are removed after the global pass
+
+
+def test_radio_link_performance_profile_separates_geometry_and_propagation(tmp_path):
+    from satellitic.analysis import RadioLinkAnalyzer
+    _, scenario_data, study_data = _write_fixture(tmp_path, dtype=np.float64)
+    scenario_data['simulation']['trajectory'] = str(tmp_path / 'mini.trj')
+    scenario_data['stations']['TX']['transmitter'].update({'power_dbw': 30.0})
+    scenario_data['links'] = [{
+        'id': 'profiled-link', 'type': 'satellite_to_ground', 'role': 'interference',
+        'transmitter_station_id': 'TX', 'receiver_station_id': 'RX0',
+        'ground_point_ids': ['G0'], 'propagation_model': 'profiled_loss'
+    }]
+    study_data['performance'] = {'profiling': True}
+    scenario = AnalysisScenario.from_json(scenario_data)
+    study = StudyRecipe.from_json(study_data)
+    calls = []
+
+    def model(**kwargs):
+        calls.append(kwargs)
+        return np.full_like(kwargs['elevation_deg'], 2.5, dtype=np.float64)
+
+    summary = RadioLinkAnalyzer(
+        scenario, study, propagation_models={'profiled_loss': model}
+    ).run()
+    profile = summary['performance_profile']
+    assert profile['enabled'] is True
+    assert profile['stages']['geometry_ground_transform']['calls'] == 1
+    assert profile['stages']['geometry_satellite_ground_links']['calls'] == 1
+    assert profile['stages']['propagation_adapter']['calls'] == 1
+    assert profile['stages']['link_budget_and_power_accumulation']['calls'] == 1
+    assert calls and profile['stages']['propagation_adapter']['seconds'] >= 0.0
+
+
+def test_radio_link_performance_profile_is_opt_in(tmp_path):
+    from satellitic.analysis import RadioLinkAnalyzer
+    _, scenario_data, study_data = _write_fixture(tmp_path, dtype=np.float64)
+    scenario_data['simulation']['trajectory'] = str(tmp_path / 'mini.trj')
+    scenario_data['links'] = [{
+        'id': 'unprofiled-link', 'type': 'satellite_to_ground', 'role': 'interference',
+        'transmitter_station_id': 'TX', 'receiver_station_id': 'RX0',
+        'ground_point_ids': ['G0']
+    }]
+    summary = RadioLinkAnalyzer(
+        AnalysisScenario.from_json(scenario_data), StudyRecipe.from_json(study_data)
+    ).run()
+    assert summary['performance_profile'] is None
