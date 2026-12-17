@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/pts-rictjo/pyitu/blob/main/docs/terrain-diffraction-result.schema.json",
+  "title": "pyitu TerrainDiffractionResult contract",
+  "description": "Stable application-facing terrain/obstacle diffraction metadata embedded in PropagationResult.to_dict(). Numeric values may be scalars or nested arrays for batched links.",
+  "type": "object",
+  "required": ["model", "mode", "status", "terrain_diffraction"],
+  "properties": {
+    "model": {"type": "string", "minLength": 1},
+    "mode": {"enum": ["deterministic", "statistical", "stochastic"]},
+    "edition": {"type": ["string", "null"]},
+    "attenuation_db": {"$ref": "#/$defs/numeric"},
+    "components_db": {"type": "object", "additionalProperties": {"$ref": "#/$defs/numeric"}},
+    "status": {"enum": ["ok", "partial", "unsupported", "invalid", "failed"]},
+    "validity": {"type": "object"},
+    "provenance": {"type": "object"},
+    "diagnostics": {"type": "object", "description": "Model-specific and not schema-stable."},
+    "warnings": {"type": "array", "items": {"type": "string"}},
+    "terrain_diffraction": {
+      "type": "object",
+      "required": ["contract_version", "mechanism", "frequency_ghz", "geometry", "data_quality", "applicability"],
+      "properties": {
+        "contract_version": {"const": "1.0"},
+        "mechanism": {"type": "string", "minLength": 1},
+        "frequency_ghz": {"$ref": "#/$defs/numeric"},
+        "geometry": {"type": "object"},
+        "data_quality": {"type": "object"},
+        "applicability": {"type": "object"}
+      },
+      "additionalProperties": true
+    }
+  },
+  "$defs": {
+    "numeric": {
+      "oneOf": [
+        {"type": "number"},
+        {"type": "array", "items": {"$ref": "#/$defs/numeric"}}
+      ]
+    }
+  },
+  "additionalProperties": true
+}
