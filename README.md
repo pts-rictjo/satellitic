@@ -245,6 +245,6 @@ $ python ${satelliticdir}/examples/validation/run_p676_clear_sky_campaign.py   -
 
 The optional `pyitu` propagation extra provides terrain-diffraction physics. `satellitic.analysis.make_pyitu_terrain_diffraction_adapter` connects P.526-16 terrestrial Delta-Bullington and Earth-space slant-profile diffraction to study propagation profiles using the stable `TerrainDiffractionResult` v1.0 contract. See `docs/RELEASE_REPORT_0.3.12.md` and `src/satellitic/analysis/README.md`.
 
-## Methodology audit
+## AI 1.10 methodology audit
 
-The implementation findings, methodological alternatives, decisions and staged follow-up work are tracked in [`docs/METHODOLOGY_AUDIT_LOG.md`](doc/METHODOLOGY_AUDIT_LOG.md).
+The implementation findings, methodological alternatives, decisions and staged follow-up work are tracked in [`docs/METHODOLOGY_AUDIT_LOG.md`](docs/METHODOLOGY_AUDIT_LOG.md). WP 5C study methods are treated as reproducible cases rather than normative truth. The field-by-field JSON parameter trace is documented in [`docs/PARAMETER_DATA_FLOW_AUDIT.md`](docs/PARAMETER_DATA_FLOW_AUDIT.md).
