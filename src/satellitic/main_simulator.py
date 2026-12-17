@@ -287,7 +287,8 @@ def main_simulator(
       * satellite_topology: {parent_name: constellation_dict_or_tle_path}
       * universe_constants: fundamental constants, e.g. G
       * celestial_constants: per-body mass, radius, MU, unnormalised zonal_harmonics,
-        and a fixed inertial-frame spin_axis (legacy J2 remains supported).
+        spin_axis (body pole), and optional gravity_axis (zonal symmetry axis).
+        gravity_axis defaults to spin_axis; both are fixed in the inertial frame.
       * initial_conditions: per-body position_m and velocity_m_s vectors
       * initial_velocity_mode: 'legacy' (default) or 'parent_tangent'
       * coordinate_frame: 'barycentric' (default), 'most_massive', 'inertial', or 'ssb_icrf'

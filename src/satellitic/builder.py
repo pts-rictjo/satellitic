@@ -243,14 +243,37 @@ def _resolve_body_constants(
         props["zonal_harmonics"] = dict(sorted(zonal.items()))
         props["J2"] = float(zonal.get(2, 0.0))
 
-        # The axis is expressed in the simulation's inertial Cartesian frame.
-        # It is normalised here and held fixed during a run.  Time-varying body
-        # attitude/rotation and precession are deliberately a later extension.
-        axis = _as_vector(props.get("spin_axis", [0.0, 0.0, 1.0]), f"{name}.spin_axis")
-        axis_norm = float(np.linalg.norm(axis))
-        if axis_norm <= 0.0:
+        # The body rotation pole and zonal-gravity symmetry axis are separate
+        # physical concepts.  The latter defaults to the former, but can be
+        # overridden for non-hydrostatic / independently fitted gravity fields.
+        # Both are fixed vectors in the simulation inertial Cartesian frame
+        # during this integration (attitude evolution is not yet propagated).
+        if "spin_axis" in props:
+            spin_axis = _as_vector(props["spin_axis"], f"{name}.spin_axis")
+            spin_axis_source = props.get("spin_axis_source", "explicit_vector")
+        elif "pole_ra_deg_j2000" in props and "pole_dec_deg_j2000" in props:
+            ra = math.radians(float(props["pole_ra_deg_j2000"]))
+            dec = math.radians(float(props["pole_dec_deg_j2000"]))
+            spin_axis = np.array([math.cos(dec) * math.cos(ra), math.cos(dec) * math.sin(ra), math.sin(dec)])
+            spin_axis_source = "pole_ra_dec_j2000"
+        else:
+            spin_axis = np.array([0.0, 0.0, 1.0])
+            spin_axis_source = "legacy_default_z"
+        spin_norm = float(np.linalg.norm(spin_axis))
+        if spin_norm <= 0.0:
             raise ValueError(f"{name}.spin_axis must be non-zero")
-        props["spin_axis"] = (axis / axis_norm).tolist()
+        props["spin_axis"] = (spin_axis / spin_norm).tolist()
+        props["spin_axis_source"] = str(spin_axis_source)
+
+        gravity_axis_is_explicit = "gravity_axis" in props
+        gravity_axis = _as_vector(props.get("gravity_axis", props["spin_axis"]), f"{name}.gravity_axis")
+        gravity_norm = float(np.linalg.norm(gravity_axis))
+        if gravity_norm <= 0.0:
+            raise ValueError(f"{name}.gravity_axis must be non-zero")
+        props["gravity_axis"] = (gravity_axis / gravity_norm).tolist()
+        props["gravity_axis_source"] = str(
+            props.get("gravity_axis_source", "explicit_vector" if gravity_axis_is_explicit else "spin_axis")
+        )
         resolved[name] = props
     return resolved
 
@@ -422,6 +445,7 @@ def _legacy_constants(universe: Mapping, body_constants: Mapping[str, Mapping],
         flat[f"{name}-J2"] = props.get("J2", 0.0)
         flat[f"{name}-zonal_harmonics"] = deepcopy(props.get("zonal_harmonics", {2: props.get("J2", 0.0)}))
         flat[f"{name}-spin_axis"] = list(props.get("spin_axis", [0.0, 0.0, 1.0]))
+        flat[f"{name}-gravity_axis"] = list(props.get("gravity_axis", props.get("spin_axis", [0.0, 0.0, 1.0])))
         flat[f"{name}-R"] = props["radius_m"]
         flat[f"{name}-MU"] = props["mu_m3_s2"]
     return flat

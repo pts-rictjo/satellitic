@@ -1020,8 +1020,9 @@ def build_params(run_system, bUseJax=bUseJax ):
     it must not be populated with fully-normalised Cbar_n0 coefficients without
     first converting them.  Missing degrees are zero-padded across parents.
 
-    ``planet_Jn_axis`` contains each parent's unit symmetry axis in the fixed
-    simulation inertial frame.  This makes the force law rotationally general,
+    ``planet_Jn_axis`` contains each parent's zonal-gravity symmetry axis in
+    the fixed simulation inertial frame. It defaults to the body's spin axis,
+    but may be explicitly overridden as ``gravity_axis``. This makes the force law rotationally general,
     but does not yet propagate body attitude or spin-axis precession.
     """
     if bUseJax:
@@ -1061,7 +1062,9 @@ def build_params(run_system, bUseJax=bUseJax ):
         planet_indices.append(idx_planet)
         planet_R.append(flat_constants.get(name + '-R', 0.0))
         planet_MU.append(flat_constants.get(name + '-MU', 0.0))
-        planet_axes.append(flat_constants.get(name + '-spin_axis', [0.0, 0.0, 1.0]))
+        planet_axes.append(flat_constants.get(
+            name + '-gravity_axis', flat_constants.get(name + '-spin_axis', [0.0, 0.0, 1.0])
+        ))
 
         # Legacy systems may only provide ``Body-J2``.  Treat that as J2 and
         # set all higher degrees to zero; the new builder supplies the mapping.
