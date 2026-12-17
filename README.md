@@ -239,3 +239,8 @@ and rerun
 ```
 $ python ${satelliticdir}/examples/validation/run_p676_clear_sky_campaign.py   --config /tmp/p676_60ghz_extended.json   --atmosphere-dir ${P835AnnualPathdir}   --period annual   --output results/p676-60ghz-extended.json   --backend numpy
 ```
+
+
+## Terrain diffraction integration
+
+The optional `pyitu` propagation extra provides terrain-diffraction physics. `satellitic.analysis.make_pyitu_terrain_diffraction_adapter` connects P.526-16 terrestrial Delta-Bullington and Earth-space slant-profile diffraction to study propagation profiles using the stable `TerrainDiffractionResult` v1.0 contract. See `docs/RELEASE_REPORT_0.3.12.md` and `src/satellitic/analysis/README.md`.
