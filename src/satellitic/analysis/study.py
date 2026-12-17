@@ -79,6 +79,7 @@ class PropagationOutput:
     validity: Mapping[str, Any] = field(default_factory=dict)
     provenance: Mapping[str, Any] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
+    terrain_diffraction: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -125,6 +126,7 @@ class PropagationAdapter:
                 validity=getattr(result, "validity", {}),
                 provenance=getattr(result, "provenance", {}),
                 warnings=tuple(getattr(result, "warnings", ())),
+                terrain_diffraction=getattr(result, "to_dict", lambda: {})().get("terrain_diffraction", {}),
             )
         return PropagationOutput(
             attenuation_db=result, model=self.profile.model, mode=self.profile.mode,
@@ -176,6 +178,9 @@ class PropagationAdapter:
             diagnostics={**dict(normalised.diagnostics), "frequency_hz": float(frequencies[i])},
             status=normalised.status, validity=normalised.validity,
             provenance=normalised.provenance, warnings=normalised.warnings,
+            terrain_diffraction=(normalised.diagnostics.get("frequency_results", [{}])[i]
+                                 if i < len(normalised.diagnostics.get("frequency_results", []))
+                                 else normalised.terrain_diffraction),
         ) for i in range(frequencies.size)]
 
 
@@ -738,3 +743,116 @@ class PyITUP619GasAdapter:
 def make_pyitu_p619_gas_adapter(ray_provider: Callable[..., Mapping[str, Any]]):
     """Create a study adapter for P.619-6 Attachment C gaseous attenuation."""
     return PyITUP619GasAdapter(ray_provider)
+
+
+
+class PyITUTerrainDiffractionAdapter:
+    """Bridge the pyitu terrain-diffraction v1.0 result contract into studies.
+
+    The provider supplies one path profile per adapter invocation. For
+    terrestrial Delta-Bullington it returns profile_distance_km,
+    terrain_height_m_amsl, tx_antenna_height_agl_m and
+    rx_antenna_height_agl_m. For Earth-space P.526 §4.6 it returns
+    terrain_distance_km, terrain_height_m_amsl, ray_height_km_amsl,
+    apparent_elevation_deg and slant_path_length_km. Frequencies are supplied
+    in Hz by the radio pipeline and converted to GHz here.
+    """
+
+    TERRESTRIAL = "itu-r-p.526-16-delta-bullington"
+    EARTH_SPACE = "itu-r-p.619-6-p.526-16-slant-path-diffraction"
+
+    def __init__(self, profile_provider: Callable[..., Mapping[str, Any]]):
+        if not callable(profile_provider):
+            raise TypeError("profile_provider must be callable")
+        self.profile_provider = profile_provider
+
+    def __call__(self, *, profile: PropagationProfile, context: PropagationContext,
+                 frequency_hz, **link_inputs):
+        import numpy as np
+        if profile.model not in (self.TERRESTRIAL, self.EARTH_SPACE):
+            raise StudyPlanError(f"unsupported terrain diffraction model {profile.model!r}")
+        if profile.mode != "deterministic":
+            raise StudyPlanError("pyitu terrain diffraction adapter currently supports deterministic profiles only")
+        if profile.edition not in (None, "16", "P.619-6/P.526-16"):
+            raise StudyPlanError(f"unsupported P.526/P.619 edition {profile.edition!r}")
+        fields = self.profile_provider(profile=profile, context=context, **link_inputs)
+        if not isinstance(fields, Mapping):
+            raise StudyPlanError("terrain profile provider must return a mapping")
+        frequencies = np.asarray(frequency_hz, dtype=np.float64)
+        if frequencies.ndim > 1 or frequencies.size == 0 or np.any(~np.isfinite(frequencies)) or np.any(frequencies <= 0):
+            raise StudyPlanError("terrain diffraction frequency_hz must be a positive scalar or 1-D vector")
+        try:
+            from pyitu.diffraction import p526_delta_bullington_diffraction_loss
+            from pyitu.p619 import p619_slant_path_diffraction_loss
+        except ImportError as exc:
+            raise StudyPlanError("terrain diffraction adapter requires pyitu with the v1.0 terrain contract") from exc
+
+        if profile.model == self.TERRESTRIAL:
+            required = ("profile_distance_km", "terrain_height_m_amsl",
+                        "tx_antenna_height_agl_m", "rx_antenna_height_agl_m")
+            missing = [k for k in required if k not in fields]
+            if missing:
+                raise StudyPlanError(f"terrestrial terrain provider omitted required fields: {missing}")
+            def evaluate(f_ghz):
+                return p526_delta_bullington_diffraction_loss(
+                    fields["profile_distance_km"], fields["terrain_height_m_amsl"],
+                    fields["tx_antenna_height_agl_m"], fields["rx_antenna_height_agl_m"],
+                    f_ghz, effective_earth_radius_km=fields.get("effective_earth_radius_km", 8500.0),
+                    polarization=fields.get("polarization", "horizontal"),
+                    relative_permittivity=fields.get("relative_permittivity", 15.0),
+                    conductivity_s_m=fields.get("conductivity_s_m", 0.005))
+        else:
+            required = ("terrain_distance_km", "terrain_height_m_amsl", "ray_height_km_amsl",
+                        "apparent_elevation_deg", "slant_path_length_km")
+            missing = [k for k in required if k not in fields]
+            if missing:
+                raise StudyPlanError(f"Earth-space terrain provider omitted required fields: {missing}")
+            allow_negative = bool(profile.parameters.get("allow_negative_elevation", False))
+            if float(fields["apparent_elevation_deg"]) < 0 and not allow_negative:
+                raise StudyPlanError("negative apparent elevation requires profile.parameters.allow_negative_elevation=true")
+            def evaluate(f_ghz):
+                return p619_slant_path_diffraction_loss(
+                    fields["terrain_distance_km"], fields["terrain_height_m_amsl"],
+                    fields["ray_height_km_amsl"], f_ghz, fields["apparent_elevation_deg"],
+                    fields["slant_path_length_km"], allow_negative_elevation=allow_negative)
+
+        results = [evaluate(float(f)/1e9) for f in frequencies.reshape(-1)]
+        quality = fields.get("data_quality", {})
+        if quality:
+            if not isinstance(quality, Mapping):
+                raise StudyPlanError("terrain profile data_quality must be a mapping")
+            from dataclasses import replace
+            results = [replace(r, data_quality=dict(quality)) for r in results]
+        attenuation = np.asarray([float(np.asarray(r.attenuation_db)) for r in results], dtype=np.float64)
+        if frequencies.ndim == 0:
+            attenuation = float(attenuation[0])
+            selected = results[0]
+        else:
+            selected = results[0]
+        contract = selected.to_dict().get("terrain_diffraction", {})
+        diagnostics = dict(selected.diagnostics)
+        diagnostics["frequency_results"] = [r.to_dict().get("terrain_diffraction", {}) for r in results]
+        components = {k: (float(np.asarray(v)) if frequencies.ndim == 0 else
+                           np.asarray([float(np.asarray(r.components_db[k])) for r in results]))
+                      for k, v in selected.components_db.items()}
+        if frequencies.ndim != 0:
+            components = {k: np.asarray([float(np.asarray(r.components_db.get(k, 0.0))) for r in results])
+                          for k in selected.components_db}
+        return PropagationOutput(
+            attenuation_db=attenuation, model=profile.model, mode="deterministic",
+            edition=profile.edition or "16", components_db=components,
+            diagnostics=diagnostics, status="partial" if any(r.status == "partial" for r in results) else "ok",
+            validity={"terrain_diffraction_contract_version": "1.0", "frequency_hz": frequencies},
+            provenance={"adapter": "satellitic.PyITUTerrainDiffractionAdapter",
+                        "pyitu_models": [r.model for r in results]},
+            warnings=tuple(dict.fromkeys(w for r in results for w in r.warnings)),
+            terrain_diffraction=contract)
+
+    def evaluate_spectrum(self, *, profile: PropagationProfile, context: PropagationContext,
+                          frequency_hz, **link_inputs):
+        return self(profile=profile, context=context, frequency_hz=frequency_hz, **link_inputs)
+
+
+def make_pyitu_terrain_diffraction_adapter(profile_provider: Callable[..., Mapping[str, Any]]):
+    """Create the stable v1.0 pyitu terrain-diffraction study adapter."""
+    return PyITUTerrainDiffractionAdapter(profile_provider)

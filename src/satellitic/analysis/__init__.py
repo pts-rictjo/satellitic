@@ -11,6 +11,7 @@ from .study import (StudyPlan, StudyPlanError, RadioStudyRunner, StudyResult,
                     PropagationProfile, PropagationOutput, PropagationContext, PropagationAdapter,
                     PyITUP676BatchAdapter, make_pyitu_p676_batch_adapter,
                     PyITUP619GasAdapter, make_pyitu_p619_gas_adapter,
+                    PyITUTerrainDiffractionAdapter, make_pyitu_terrain_diffraction_adapter,
                     LinkGeometryBatch)
 from .ray_geometry import AtmosphericRayBatch, build_spherical_atmospheric_rays
 from .atmosphere import PyITUAtmosphereRayProvider, AtmosphereRegionManager
@@ -41,7 +42,8 @@ __all__ = [
     'StudyPlan', 'StudyPlanError', 'RadioStudyRunner', 'StudyResult',
     'PropagationProfile', 'PropagationOutput', 'PropagationContext', 'PropagationAdapter',
     'PyITUP676BatchAdapter', 'make_pyitu_p676_batch_adapter',
-    'PyITUP619GasAdapter', 'make_pyitu_p619_gas_adapter', 'LinkGeometryBatch',
+    'PyITUP619GasAdapter', 'make_pyitu_p619_gas_adapter',
+    'PyITUTerrainDiffractionAdapter', 'make_pyitu_terrain_diffraction_adapter', 'LinkGeometryBatch',
     'AtmosphericRayBatch', 'build_spherical_atmospheric_rays', 'PyITUAtmosphereRayProvider',
     'AtmosphereRegionManager', 'P676ConvergenceResult', 'run_p676_segment_convergence',
     'benchmark_p676_backends',

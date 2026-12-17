@@ -466,6 +466,17 @@ See `doc/ATMOSPHERIC_RAY_INTEGRATION_0.3.2.md` for regional tile planning,
 antimeridian handling, convergence checks, backend benchmarking and the
 explicit boundary before P.618.
 
+## Terrain diffraction adapter (contract v1.0)
+
+`make_pyitu_terrain_diffraction_adapter(profile_provider)` connects pyitu terrain diffraction to a study propagation profile. Supported profile model identifiers are:
+
+- `itu-r-p.526-16-delta-bullington` — provider returns `profile_distance_km`, `terrain_height_m_amsl`, `tx_antenna_height_agl_m` and `rx_antenna_height_agl_m`.
+- `itu-r-p.619-6-p.526-16-slant-path-diffraction` — provider returns `terrain_distance_km`, `terrain_height_m_amsl`, `ray_height_km_amsl`, `apparent_elevation_deg` and `slant_path_length_km`.
+
+The radio pipeline supplies `frequency_hz`; the adapter converts it to GHz for pyitu. The provider supplies one profile per adapter invocation, so terrain acquisition and coordinate/ray geometry remain application responsibilities. `PropagationOutput.terrain_diffraction` carries the frozen v1.0 metadata object; model-specific numerical details remain in diagnostics. Spectrum evaluation returns one contract object per frequency.
+
+Negative apparent elevation is disabled by default. It requires `profile.parameters.allow_negative_elevation=true` and a provider-supplied, independently validated refracted ray profile. This is an explicit engineering gate, not a claim that arbitrary negative-elevation geometries are valid.
+
 ## Time-aware statistics
 
 `analysis.statistics.TemporalStatisticsOperator` is the reusable statistics
