@@ -22,6 +22,7 @@ from .study import LinkGeometryBatch
 from .statistics import TemporalStatisticsOperator, TemporalStatisticsError
 from .protection import (resolve_acm_diagnostic, evaluate_acm_is_diagnostic,
                          ProtectionConfigurationError)
+from .pfd_mask import ElevationPFDMask, PFDMaskError
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,39 @@ def _pattern(station: dict, scenario=None) -> dict:
         definition = scenario.antennas[antenna_id]
         return definition.get('pattern', definition)
     return ant.get('pattern', ant if ant.get('type') in {'isotropic', 'constant', 'grid'} else {'type': 'isotropic'})
+
+
+def _boresight_relative_enu_angles(azimuth_deg, elevation_deg, pointing):
+    """Return LOS angles in a fixed local-ENU antenna frame.
+
+    ``pointing`` must be a fixed local_enu azimuth/elevation. The local
+    antenna x-axis is the direction of increasing azimuth at boresight; y is
+    the corresponding upward tangent; z is the boresight. This defines roll
+    explicitly and keeps pattern boresight at (az=0, el=0).
+    """
+    if not isinstance(pointing, dict) or pointing.get('type', 'fixed') != 'fixed':
+        raise RadioLinkError('Only fixed antenna pointing is currently integrated; use type=fixed')
+    if pointing.get('frame') != 'local_enu':
+        raise RadioLinkError("Fixed receive pointing currently requires frame='local_enu'")
+    if 'azimuth_deg' not in pointing or 'elevation_deg' not in pointing:
+        raise RadioLinkError('Fixed receive pointing requires azimuth_deg and elevation_deg to define boresight and roll')
+    az0 = np.deg2rad(float(pointing['azimuth_deg']))
+    el0 = np.deg2rad(float(pointing['elevation_deg']))
+    if not np.isfinite(az0) or not np.isfinite(el0) or not -90.0 <= np.rad2deg(el0) <= 90.0:
+        raise RadioLinkError('Fixed receive pointing angles must be finite and elevation in [-90, 90]')
+    az, el = np.broadcast_arrays(np.deg2rad(np.asarray(azimuth_deg, dtype=np.float64)),
+                                 np.deg2rad(np.asarray(elevation_deg, dtype=np.float64)))
+    los = np.stack((np.cos(el)*np.sin(az), np.cos(el)*np.cos(az), np.sin(el)), axis=-1)
+    bore = np.asarray([np.cos(el0)*np.sin(az0), np.cos(el0)*np.cos(az0), np.sin(el0)])
+    right = np.asarray([np.cos(az0), -np.sin(az0), 0.0])
+    up = np.cross(right, bore)
+    up /= max(float(np.linalg.norm(up)), 1e-30)
+    x = np.sum(los*right, axis=-1)
+    y = np.sum(los*up, axis=-1)
+    z = np.sum(los*bore, axis=-1)
+    rel_az = np.rad2deg(np.arctan2(x, z))
+    rel_el = np.rad2deg(np.arctan2(y, np.sqrt(x*x + z*z)))
+    return rel_az, rel_el
 
 
 def _local_satellite_angles(direction, position, velocity=None):
@@ -117,6 +151,13 @@ class RadioLinkAnalyzer:
         self.protection_criteria = tuple(
             scenario.protection_criteria if study_criteria is None else study_criteria
         )
+        mask_cfg = protection_cfg.get('pfd_mask')
+        try:
+            self.pfd_mask = None if mask_cfg is None else ElevationPFDMask.from_config(mask_cfg)
+        except PFDMaskError as exc:
+            raise RadioLinkError(f'Invalid study.protection.pfd_mask: {exc}') from exc
+        self.mask_assessment_status = ('skipped_user_mask_supplied' if self.pfd_mask is not None
+                                       else 'no_user_mask_supplied')
         if not all(isinstance(item, dict) for item in self.protection_criteria):
             raise RadioLinkError('study.protection.criteria must be an array of objects')
         statistics_cfg = study.raw.get('statistics', {}) or {}
@@ -394,7 +435,11 @@ class RadioLinkAnalyzer:
                     txvel = None if sat_velocity is None else sat_velocity[:,cand_lookup,:]
                     txaz,txel = _local_satellite_angles(txdir, sat_position, txvel)
                     txgain = antenna_gain_dbi(pat_tx, txaz, txel)
-                    rxgain = antenna_gain_dbi(pat_rx, az[:,gi,cand_lookup], el[:,gi,cand_lookup])
+                    rx_az, rx_el = az[:,gi,cand_lookup], el[:,gi,cand_lookup]
+                    rx_pointing = self.scenario.effective_pointing(rxid, self.study)
+                    if rx_pointing is not None:
+                        rx_az, rx_el = _boresight_relative_enu_angles(rx_az, rx_el, rx_pointing)
+                    rxgain = antenna_gain_dbi(pat_rx, rx_az, rx_el)
                     components = spectral_coupling_bins(
                         tx, rx, quadrature_order=link.get('spectral_quadrature_order', 3))
                     if not components:
@@ -545,6 +590,23 @@ class RadioLinkAnalyzer:
                         )
                         received_spectral_w += db_to_linear(component_rx_dbw)
                     pr = linear_to_db(received_spectral_w)
+                    # A supplied elevation-dependent PFD mask is a hard cap on
+                    # the received PFD at this victim location. Convert the
+                    # PFD cap to receiver input power using effective aperture;
+                    # antenna gain is already directional (rxgain), and feeder
+                    # loss is applied exactly once here.
+                    if self.pfd_mask is not None and role != 'wanted':
+                        mask_pfd = self.pfd_mask.evaluate(el[:,gi,cand_lookup])
+                        f_ref = float(rx.get('frequency_hz', tx.get('frequency_hz')))
+                        wavelength = 299_792_458.0 / f_ref
+                        effective_aperture = (10.0 ** (rxgain / 10.0)) * wavelength**2 / (4.0*np.pi)
+                        bandwidth_mhz = float(rx.get('bandwidth_hz', 0.0)) / 1e6
+                        if bandwidth_mhz <= 0:
+                            raise RadioLinkError('PFD mask requires positive receiver bandwidth_hz')
+                        cap_dbw = (mask_pfd + 10.0*np.log10(bandwidth_mhz)
+                                   + 10.0*np.log10(np.maximum(effective_aperture, 1e-300))
+                                   - float(rx.get('loss_db', 0.0)))
+                        pr = np.minimum(pr, cap_dbw)
                     pr = np.where(local_mask, pr, np.nan)
                     # Contributions from multiple configured links add in linear power.
                     target = wanted_powers if str(link.get('role','interference')).casefold() == 'wanted' else interference_powers
@@ -712,4 +774,7 @@ class RadioLinkAnalyzer:
                                          'gap_factor': self.statistics_gap_factor},
                           'require_complete_coverage_for_protection': self.statistics_require_complete_coverage},
             'protection_criteria':criteria,
+            'pfd_mask': None if self.pfd_mask is None else self.pfd_mask.to_manifest(),
+            'mask_assessment': {'status': self.mask_assessment_status,
+                                'reason': ('A user-supplied mask was evaluated directly; mask derivation/assessment was bypassed.' if self.pfd_mask is not None else 'No user-supplied mask was provided.')},
             'acm_is_diagnostic': acm_summary}

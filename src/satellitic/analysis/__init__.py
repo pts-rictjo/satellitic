@@ -6,6 +6,7 @@ from .visibility import (
 )
 from .pointing import PointingSample, PointingError, resolve_pointing
 from .link_pipeline import RadioLinkAnalyzer, RadioLinkBatchResult, RadioLinkError
+from .pfd_mask import ElevationPFDMask, PFDMaskError
 from .statistics import TemporalStatisticsOperator, TemporalStatisticsResult, TemporalStatisticsError
 from .study import (StudyPlan, StudyPlanError, RadioStudyRunner, StudyResult,
                     PropagationProfile, PropagationOutput, PropagationContext, PropagationAdapter,
@@ -38,6 +39,7 @@ __all__ = [
     'VisibilityAnalyzer', 'VisibilityBatchResult', 'BaselineAnalyzer', 'BaselineBatchResult',
     'PointingSample', 'PointingError', 'resolve_pointing',
     'RadioLinkAnalyzer', 'RadioLinkBatchResult', 'RadioLinkError',
+    'ElevationPFDMask', 'PFDMaskError',
     'TemporalStatisticsOperator', 'TemporalStatisticsResult', 'TemporalStatisticsError',
     'StudyPlan', 'StudyPlanError', 'RadioStudyRunner', 'StudyResult',
     'PropagationProfile', 'PropagationOutput', 'PropagationContext', 'PropagationAdapter',

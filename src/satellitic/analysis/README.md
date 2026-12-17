@@ -423,8 +423,12 @@ not zero-loss fallbacks.
   assumptions; no ellipsoidal geodesy, terrain, refractivity bending or
   precession/nutation/polar motion.
 - Satellite antenna orientation is nadir/along-track, not full spacecraft
-  attitude; pointing overrides are not yet transformed into antenna boresight
-  coordinates. Pattern grids are absolute in their local frame.
+  attitude. Fixed receiver pointing in `local_enu` is transformed into a
+  boresight-relative pattern frame with an explicit roll convention; unsupported
+  receiver pointing models fail rather than being ignored. Satellite TX pointing
+  overrides are not yet transformed into an attitude/beam-relative frame. Pattern
+  grids use boresight-relative angles for this fixed RX mode and absolute local
+  frame angles otherwise.
 - Propagation is a strict injected adapter. The study execution layer now
   includes spherical straight-line atmospheric ray segmentation and a
   preloaded-field bridge to pyitu P.676-13. The `AtmosphereRegionManager`
@@ -570,3 +574,34 @@ protection:
       modulation: 256-QAM
       coding_rate: "3/4"
 ```
+
+### User-supplied elevation-dependent PFD masks
+
+A study may supply `protection.pfd_mask` as an ordered set of arrival-elevation
+knots. Levels are in dB(W/m²)/MHz at the victim location. The current
+interpolation is linear between knots, with endpoint hold outside the supplied
+range. Elevation is measured above the local horizon. At least two strictly
+increasing knots in [0°, 90°] are required.
+
+```json
+"protection": {
+  "pfd_mask": {
+    "interpolation": "linear",
+    "points": [
+      {"elevation_deg": 0, "pfd_dbw_m2_mhz": -125},
+      {"elevation_deg": 10, "pfd_dbw_m2_mhz": -121},
+      {"elevation_deg": 15, "pfd_dbw_m2_mhz": -105},
+      {"elevation_deg": 90, "pfd_dbw_m2_mhz": -105}
+    ]
+  }
+}
+```
+
+When this object is present, the supplied mask is used directly and mask
+assessment/derivation is bypassed. It caps interference-role link power after
+propagation and directional receive gain, using the receiver effective
+aperture, bandwidth and receiver loss to convert the PFD limit to receiver
+input power. Wanted links are not capped. Results contain the exact mask and
+`mask_assessment.status = "skipped_user_mask_supplied"`. No population-growth
+scaling factor or X(N) rule is embedded. Without a supplied mask, this feature
+does not invent one; mask derivation remains a separate study step.
