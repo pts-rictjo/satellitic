@@ -179,6 +179,29 @@ class TrajectoryFrameAdapter:
         relative_v = None if v is None else v - v[:, b:b+1, :]
         return relative_p, relative_v
 
+    def body_fixed_iau(self, vectors_body_centred_inertial, times_s, *, orientation_provider):
+        """Transform body-centred GCRS/ICRF vectors to ITRF using an IAU provider.
+
+        The provider must carry an explicit TDB frame-zero epoch matching this
+        trajectory, plus independently converted TT/UT1 epochs and EOP values.
+        """
+        self._require_recognized()
+        if self.description.epoch_jd is None or self.description.epoch_time_scale != "TDB":
+            raise FrameAdapterError(
+                "IAU Earth orientation requires a trajectory frame-zero epoch in TDB"
+            )
+        provider_epoch = getattr(orientation_provider, "epoch_tdb_jd", None)
+        if provider_epoch is None or not np.isclose(
+            float(provider_epoch), self.description.epoch_jd, rtol=0.0, atol=1e-10
+        ):
+            raise FrameAdapterError(
+                "Earth-orientation provider epoch_tdb_jd must match the trajectory frame-zero epoch"
+            )
+        transform = getattr(orientation_provider, "inertial_to_itrf", None)
+        if not callable(transform):
+            raise FrameAdapterError("orientation_provider must expose inertial_to_itrf(vectors, times_s)")
+        return transform(vectors_body_centred_inertial, times_s)
+
     def body_fixed(self, vectors_body_centred_inertial, times_s, *, orientation: Mapping):
         """Rotate body-centred inertial vectors using an explicit spin model."""
         self._require_recognized()

@@ -2,6 +2,8 @@
 from .scenario import AnalysisScenario, StudyRecipe, ScenarioError
 from .trajectory import TrajectorySource, TrajectoryBatch, TrajectoryError
 from .frames import TrajectoryFrameAdapter, FrameDescription, FrameAdapterError
+from .earth_orientation import (EarthOrientationError, Iau2006EarthOrientationProvider,
+                                StationGeometry, station_geometry_wgs84, itrf_los_to_az_el)
 from .visibility import (
     VisibilityAnalyzer, VisibilityBatchResult, BaselineAnalyzer, BaselineBatchResult,
 )
@@ -39,6 +41,8 @@ __all__ = [
     'AnalysisScenario', 'StudyRecipe', 'ScenarioError',
     'TrajectorySource', 'TrajectoryBatch', 'TrajectoryError',
     'TrajectoryFrameAdapter', 'FrameDescription', 'FrameAdapterError',
+    'EarthOrientationError', 'Iau2006EarthOrientationProvider', 'StationGeometry',
+    'station_geometry_wgs84', 'itrf_los_to_az_el',
     'VisibilityAnalyzer', 'VisibilityBatchResult', 'BaselineAnalyzer', 'BaselineBatchResult',
     'PointingSample', 'PointingError', 'resolve_pointing',
     'PointingSweepResult', 'PointingSweepError', 'sweep_receiver_pointing',
