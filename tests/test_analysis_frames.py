@@ -19,10 +19,13 @@ def _source(mode='ssb_icrf', *, position='m', velocity='m/s', time='s'):
     }
     return SimpleNamespace(
         metadata={'coordinate_frame': frame, 'position_unit': position,
-                  'velocity_unit': velocity, 'time_unit': time},
+                  'velocity_unit': velocity, 'time_unit': time,
+                  'epoch_jd': 2460000.5, 'epoch_time_scale': 'TDB'},
         ledger={'coordinate_frame': frame, 'units': {'position': position,
                  'velocity': velocity, 'time': time},
-                'run_parameters': {'coordinate_frame': mode}},
+                'run_parameters': {'coordinate_frame': mode,
+                                   'epoch_tdb_jd': 2460000.5,
+                                   'epoch_time_scale': 'TDB'}},
     )
 
 
@@ -66,6 +69,50 @@ def test_body_fixed_requires_explicit_orientation():
         adapter.body_fixed(np.zeros((1, 1, 3)), [0.0], orientation={})
     out = adapter.body_fixed(
         np.array([[[1., 0., 0.]]]), [0.0],
-        orientation={'spin_axis_inertial': [0, 0, 1], 'angular_rate_rad_s': 0.0},
+        orientation={'spin_axis_inertial': [0, 0, 1],
+                     'prime_meridian_reference_inertial': [1, 0, 0],
+                     'angular_rate_rad_s': 0.0,
+                     'prime_meridian_angle_rad': 0.0,
+                     'reference_epoch_jd': 2460000.5,
+                     'reference_epoch_time_scale': 'TDB'},
     )
     np.testing.assert_allclose(out, [[[1., 0., 0.]]])
+
+
+def test_body_fixed_requires_absolute_epoch_and_matching_time_scale():
+    src = _source()
+    src.metadata.pop('epoch_jd')
+    src.metadata.pop('epoch_time_scale')
+    src.ledger['run_parameters'].pop('epoch_tdb_jd')
+    src.ledger['run_parameters'].pop('epoch_time_scale')
+    adapter = TrajectoryFrameAdapter(src)
+    orientation = {'spin_axis_inertial': [0, 0, 1],
+                   'prime_meridian_reference_inertial': [1, 0, 0],
+                   'angular_rate_rad_s': 0.0,
+                   'prime_meridian_angle_rad': 0.0, 'reference_epoch_jd': 2460000.5,
+                   'reference_epoch_time_scale': 'TDB'}
+    with pytest.raises(FrameAdapterError, match='no absolute epoch'):
+        adapter.body_fixed(np.zeros((1, 1, 3)), [0.0], orientation=orientation)
+
+
+def test_body_fixed_rejects_mismatched_epoch_scale():
+    adapter = TrajectoryFrameAdapter(_source())
+    orientation = {'spin_axis_inertial': [0, 0, 1],
+                   'prime_meridian_reference_inertial': [1, 0, 0],
+                   'angular_rate_rad_s': 0.0,
+                   'prime_meridian_angle_rad': 0.0, 'reference_epoch_jd': 2460000.5,
+                   'reference_epoch_time_scale': 'UTC'}
+    with pytest.raises(FrameAdapterError, match='different time scales'):
+        adapter.body_fixed(np.zeros((1, 1, 3)), [0.0], orientation=orientation)
+
+
+def test_body_fixed_uses_explicit_prime_meridian_reference():
+    adapter = TrajectoryFrameAdapter(_source())
+    orientation = {'spin_axis_inertial': [0, 0, 1],
+                   'prime_meridian_reference_inertial': [1, 0, 0],
+                   'angular_rate_rad_s': 0.0,
+                   'prime_meridian_angle_rad': np.pi / 2,
+                   'reference_epoch_jd': 2460000.5,
+                   'reference_epoch_time_scale': 'TDB'}
+    out = adapter.body_fixed(np.array([[[0., 1., 0.]]]), [0.0], orientation=orientation)
+    np.testing.assert_allclose(out, [[[1., 0., 0.]]], atol=1e-12)
