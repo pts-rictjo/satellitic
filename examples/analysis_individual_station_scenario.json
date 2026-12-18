@@ -1,0 +1,83 @@
+{
+  "schema": "satellitic.scenario",
+  "schema_version": 2,
+  "scenario": {
+    "id": "individual_station_example",
+    "name": "Global defaults with individual stations",
+    "description": "Illustrates global defaults and per-station overrides without station groups. Replace trajectory and radio values with study data."
+  },
+  "simulation": {
+    "trajectory": "../runs/system_a.trj",
+    "metadata": "../runs/system_a.meta.json",
+    "ledger": "../runs/system_a.ledger.json"
+  },
+  "environment": {
+    "primary_body": "Earth",
+    "body_shape": "sphere",
+    "reference_radius_m": 6378137.0,
+    "body_orientation": {
+      "model": "uniform_rotation",
+      "spin_axis_inertial": [0.0, 0.0, 1.0],
+      "angular_rate_rad_s": 0.00007292115,
+      "prime_meridian_angle_rad": 0.0
+    }
+  },
+  "radio_defaults": {
+    "transmitter": {
+      "frequency_hz": 39000000000.0,
+      "bandwidth_hz": 100000000.0,
+      "power_dbw": 20.0
+    },
+    "receiver": {
+      "frequency_hz": 39000000000.0,
+      "bandwidth_hz": 56000000.0,
+      "noise_figure_db": 6.0
+    },
+    "antenna": {
+      "type": "constant",
+      "gain_dbi": 0.0
+    }
+  },
+  "terrestrial_points": [
+    {
+      "id": "FS_001",
+      "longitude_deg": 18.06,
+      "latitude_deg": 59.33,
+      "height_m": 45.0,
+      "receiver_station_ids": ["FS_001_RX"]
+    }
+  ],
+  "stations": {
+    "A17_TX": {
+      "type": "spaceborne",
+      "transmitter": {"power_dbw": 23.0},
+      "antenna": {"type": "constant", "gain_dbi": 30.0}
+    },
+    "FS_001_RX": {
+      "type": "terrestrial",
+      "receiver": {"noise_figure_db": 5.0},
+      "antenna": {"type": "constant", "gain_dbi": 42.0}
+    }
+  },
+  "radio_systems": {
+    "A17_TX_SYSTEM": {
+      "role": "transmitter",
+      "station_id": "A17_TX",
+      "satellite_id": "A17"
+    },
+    "FS_001_RX_SYSTEM": {
+      "role": "receiver",
+      "station_id": "FS_001_RX"
+    }
+  },
+  "links": [
+    {
+      "id": "A17_to_FS_001",
+      "type": "satellite_to_ground",
+      "role": "interference",
+      "transmitter_radio_system_id": "A17_TX_SYSTEM",
+      "receiver_radio_system_id": "FS_001_RX_SYSTEM",
+      "ground_point_ids": ["FS_001"]
+    }
+  ]
+}

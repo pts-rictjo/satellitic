@@ -1,0 +1,120 @@
+{
+  "schema": "satellitic.scenario",
+  "schema_version": 2,
+  "scenario": {
+    "id": "system_a_to_fs_network",
+    "name": "System A to fixed-service network",
+    "description": "Illustrative group-based NGSO-to-terrestrial interference study. Replace all paths and radio values with study data."
+  },
+  "simulation": {
+    "trajectory": "../runs/system_a.trj",
+    "metadata": "../runs/system_a.meta.json",
+    "ledger": "../runs/system_a.ledger.json"
+  },
+  "environment": {
+    "primary_body": "Earth",
+    "body_shape": "sphere",
+    "reference_radius_m": 6378137.0,
+    "body_orientation": {
+      "model": "uniform_rotation",
+      "spin_axis_inertial": [0.0, 0.0, 1.0],
+      "angular_rate_rad_s": 0.00007292115,
+      "prime_meridian_angle_rad": 0.0
+    }
+  },
+  "radio_defaults": {
+    "transmitter": {
+      "frequency_hz": 39000000000.0,
+      "bandwidth_hz": 100000000.0,
+      "power_dbw": 20.0
+    },
+    "receiver": {
+      "frequency_hz": 39000000000.0,
+      "bandwidth_hz": 56000000.0,
+      "noise_figure_db": 6.0
+    },
+    "antenna": {
+      "type": "constant",
+      "gain_dbi": 0.0
+    }
+  },
+  "station_groups": {
+    "system_A": {
+      "type": "satellite",
+      "description": "All System A satellites in the trajectory, e.g. A0 through A1000.",
+      "selection": {
+        "parent": "Earth",
+        "types": ["Satellite"],
+        "name_prefix": "A"
+      },
+      "radio_defaults": {
+        "transmitter": {
+          "power_dbw": 23.0
+        },
+        "antenna": {
+          "type": "constant",
+          "gain_dbi": 30.0
+        }
+      }
+    },
+    "fs_network": {
+      "type": "terrestrial",
+      "description": "Fixed-service receiver sites; each site retains its own coordinates and height.",
+      "point_ids": ["FS_001", "FS_002"],
+      "radio_defaults": {
+        "receiver": {
+          "noise_figure_db": 5.0
+        },
+        "antenna": {
+          "type": "constant",
+          "gain_dbi": 42.0
+        }
+      }
+    }
+  },
+  "terrestrial_points": [
+    {
+      "id": "FS_001",
+      "longitude_deg": 18.06,
+      "latitude_deg": 59.33,
+      "height_m": 45.0
+    },
+    {
+      "id": "FS_002",
+      "longitude_deg": 15.62,
+      "latitude_deg": 58.41,
+      "height_m": 110.0
+    }
+  ],
+  "radio_systems": {
+    "SYSTEM_A_TX": {
+      "role": "transmitter",
+      "station_group_id": "system_A",
+      "transmitter": {},
+      "antenna": {
+        "type": "constant",
+        "gain_dbi": 31.0
+      }
+    },
+    "FS_RX": {
+      "role": "receiver",
+      "station_group_id": "fs_network",
+      "receiver": {},
+      "antenna": {
+        "type": "constant",
+        "gain_dbi": 43.0
+      }
+    }
+  },
+  "links": [
+    {
+      "id": "system_A_to_fs_network",
+      "type": "satellite_to_ground",
+      "role": "interference",
+      "transmitter_group_id": "system_A",
+      "transmitter_radio_system_id": "SYSTEM_A_TX",
+      "receiver_group_id": "fs_network",
+      "receiver_radio_system_id": "FS_RX"
+    }
+  ]
+}
