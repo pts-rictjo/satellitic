@@ -19,6 +19,11 @@ import numpy as np
 from ..ephemeris import SolarSystemDefinition, HORIZONS_API
 
 
+# Keep GET requests comfortably below common proxy/server URL limits.  The
+# exact encoded URL length is measured after requests applies percent-encoding.
+HORIZONS_MAX_URL_LENGTH = 1800
+
+
 _VECTOR_RE = re.compile(
     r"\bX\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)\s+"
     r"Y\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)\s+"
@@ -52,7 +57,13 @@ def _query_horizons_series(
     session=None,
     timeout: float = 30.0,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-    """Fetch multiple geometric SSB/ICRF states for one target in one request."""
+    """Fetch geometric SSB/ICRF states for one target.
+
+    Uniform epochs use Horizons' compact START_TIME/STOP_TIME/STEP_SIZE
+    representation.  Irregular epochs use TLIST, split into multiple requests
+    when the fully encoded GET URL would exceed ``HORIZONS_MAX_URL_LENGTH``.
+    Returned arrays retain the caller's epoch order.
+    """
     import requests
 
     epochs = [float(x) for x in epochs_tdb_jd]
@@ -62,7 +73,7 @@ def _query_horizons_series(
         raise ValueError("epochs_tdb_jd must be strictly increasing")
 
     client = requests if session is None else session
-    params = {
+    base_params = {
         "format": "json",
         "COMMAND": f"'{target}'",
         "OBJ_DATA": "NO",
@@ -79,16 +90,9 @@ def _query_horizons_series(
         "VEC_LABELS": "YES",
     }
 
-    # A TLIST containing hundreds or thousands of Julian dates can exceed
-    # practical URL-length limits.  The validator normally requests uniformly
-    # spaced TRJX frames, which Horizons can express compactly as a time span
-    # plus a unitless STEP_SIZE (number of equal intervals).  Keep TLIST for
-    # singleton or genuinely irregular epoch sequences.
     if len(epochs) >= 2:
         epoch_array = np.asarray(epochs, dtype=np.float64)
         intervals = np.diff(epoch_array)
-        # Adding small time offsets to a large Julian Date quantizes values
-        # at roughly one JD ULP; allow a few ULPs when testing equal spacing.
         jd_resolution = float(np.spacing(np.max(np.abs(epoch_array))))
         uniform = np.allclose(
             intervals, intervals[0], rtol=1e-10, atol=8.0 * jd_resolution
@@ -97,39 +101,94 @@ def _query_horizons_series(
         uniform = False
 
     if uniform:
-        params.update({
+        request_params = [{
+            **base_params,
             "START_TIME": f"JD {epochs[0]:.9f}",
             "STOP_TIME": f"JD {epochs[-1]:.9f}",
             "STEP_SIZE": str(len(epochs) - 1),
-        })
+        }]
     else:
-        params.update({
-            "TLIST": "'" + ",".join(f"{x:.9f}" for x in epochs) + "'",
-            "TLIST_TYPE": "JD",
-        })
+        # Greedily pack epochs using the actual percent-encoded URL length.
+        # This avoids relying on an arbitrary number of dates per request and
+        # also protects against target IDs / base parameters of varying size.
+        request_params = []
+        chunk: list[float] = []
 
-    response = client.get(HORIZONS_API, params=params, timeout=timeout)
-    response.raise_for_status()
-    payload = response.json()
-    if payload.get("error"):
-        raise RuntimeError(f"JPL Horizons error for target {target}: {payload['error']}")
-    result = payload.get("result")
-    if not isinstance(result, str) or "$$SOE" not in result or "$$EOE" not in result:
-        raise ValueError(f"Incomplete Horizons vector response for target {target}")
-    block = result.split("$$SOE", 1)[1].split("$$EOE", 1)[0]
-    p_matches = list(_VECTOR_RE.finditer(block))
-    v_matches = list(_VELOCITY_RE.finditer(block))
-    if len(p_matches) != len(epochs) or len(v_matches) != len(epochs):
-        raise ValueError(
-            f"Horizons returned {len(p_matches)} positions and {len(v_matches)} velocities "
-            f"for {len(epochs)} requested epochs (target {target})"
+        def tlist_params(values: list[float]) -> dict[str, Any]:
+            return {
+                **base_params,
+                "TLIST": "'" + ",".join(f"{x:.9f}" for x in values) + "'",
+                "TLIST_TYPE": "JD",
+            }
+
+        for epoch in epochs:
+            candidate = [*chunk, epoch]
+            candidate_params = tlist_params(candidate)
+            prepared = requests.Request(
+                "GET", HORIZONS_API, params=candidate_params
+            ).prepare()
+            if len(prepared.url or "") <= HORIZONS_MAX_URL_LENGTH:
+                chunk = candidate
+                continue
+            if not chunk:
+                raise ValueError(
+                    "A single Horizons TLIST epoch exceeds the configured URL-length limit"
+                )
+            request_params.append(tlist_params(chunk))
+            chunk = [epoch]
+            single_url = requests.Request(
+                "GET", HORIZONS_API, params=tlist_params(chunk)
+            ).prepare().url or ""
+            if len(single_url) > HORIZONS_MAX_URL_LENGTH:
+                raise ValueError(
+                    "A single Horizons TLIST epoch exceeds the configured URL-length limit"
+                )
+        if chunk:
+            request_params.append(tlist_params(chunk))
+
+    all_positions: list[list[float]] = []
+    all_velocities: list[list[float]] = []
+    signatures = []
+    for params in request_params:
+        response = client.get(HORIZONS_API, params=params, timeout=timeout)
+        response.raise_for_status()
+        payload = response.json()
+        if payload.get("error"):
+            raise RuntimeError(f"JPL Horizons error for target {target}: {payload['error']}")
+        result = payload.get("result")
+        if not isinstance(result, str) or "$$SOE" not in result or "$$EOE" not in result:
+            raise ValueError(f"Incomplete Horizons vector response for target {target}")
+        block = result.split("$$SOE", 1)[1].split("$$EOE", 1)[0]
+        p_matches = list(_VECTOR_RE.finditer(block))
+        v_matches = list(_VELOCITY_RE.finditer(block))
+        expected_count = (
+            len(epochs) if "START_TIME" in params else
+            len(params["TLIST"].strip("'").split(","))
         )
-    positions = np.asarray([[float(x) * 1000.0 for x in m.groups()] for m in p_matches])
-    velocities = np.asarray([[float(x) * 1000.0 for x in m.groups()] for m in v_matches])
-    return positions, velocities, {
+        if len(p_matches) != expected_count or len(v_matches) != expected_count:
+            raise ValueError(
+                f"Horizons returned {len(p_matches)} positions and {len(v_matches)} velocities "
+                f"for {expected_count} requested epochs (target {target})"
+            )
+        all_positions.extend(
+            [[float(x) * 1000.0 for x in match.groups()] for match in p_matches]
+        )
+        all_velocities.extend(
+            [[float(x) * 1000.0 for x in match.groups()] for match in v_matches]
+        )
+        signatures.append(payload.get("signature"))
+
+    if len(all_positions) != len(epochs) or len(all_velocities) != len(epochs):
+        raise ValueError(
+            f"Horizons returned {len(all_positions)} states for {len(epochs)} epochs "
+            f"(target {target})"
+        )
+    return np.asarray(all_positions), np.asarray(all_velocities), {
         "target": str(target),
-        "query_parameters": params,
-        "signature": payload.get("signature"),
+        "query_parameters": request_params[0] if len(request_params) == 1 else {
+            "chunks": request_params
+        },
+        "signature": signatures[0] if len(signatures) == 1 else signatures,
     }
 
 
