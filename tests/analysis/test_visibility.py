@@ -905,6 +905,7 @@ def test_radio_link_integrates_frequency_dependent_spectral_propagation(tmp_path
     assert result.received_power_dbw[0, 0, 0] == pytest.approx(expected_dbw, abs=1e-8)
 
 
+@pytest.mark.pyitu
 def test_radio_link_uses_batched_pyitu_adapter_for_spectral_mask(tmp_path):
     pytest.importorskip('pyitu')
     from satellitic.analysis import (
@@ -1086,3 +1087,129 @@ def test_radio_link_performance_profile_is_opt_in(tmp_path):
         AnalysisScenario.from_json(scenario_data), StudyRecipe.from_json(study_data)
     ).run()
     assert summary['performance_profile'] is None
+
+
+def test_station_groups_share_radio_configuration_for_satellites_and_ground_points(tmp_path):
+    """A group-level radio template is applied to all trajectory/ground members."""
+    from satellitic.analysis import RadioLinkAnalyzer
+    path, scenario_data, study_data = _write_fixture(tmp_path, dtype=np.float64)
+    scenario_data['schema_version'] = 2
+    scenario_data['simulation']['trajectory'] = str(path)
+    scenario_data['selection'] = {'satellite_parent': 'Earth'}
+    scenario_data['stations'] = {}
+    scenario_data['satellite_station_assignments'] = {}
+    scenario_data['terrestrial_points'] = [
+        {'id': 'G0', 'longitude_deg': 0, 'latitude_deg': 0, 'height_m': 20},
+        {'id': 'G90', 'longitude_deg': 0, 'latitude_deg': 0, 'height_m': 30},
+    ]
+    scenario_data['station_groups'] = {
+        'system_A': {
+            'type': 'satellite',
+            'selection': {'parent': 'Earth', 'name_prefix': 'SAT-'},
+        },
+        'fs_network': {
+            'type': 'terrestrial',
+            'point_ids': ['G0', 'G90'],
+        },
+    }
+    scenario_data['radio_defaults'] = {
+        'transmitter': {'frequency_hz': 10e9, 'bandwidth_hz': 10e6},
+        'receiver': {'frequency_hz': 10e9, 'bandwidth_hz': 10e6},
+        'antenna': {'type': 'constant', 'gain_dbi': 0.0},
+    }
+    scenario_data['station_groups']['system_A']['radio_defaults'] = {
+        'transmitter': {'power_dbw': 30.0},
+        'antenna': {'gain_dbi': 5.0},
+    }
+    scenario_data['station_groups']['fs_network']['radio_defaults'] = {
+        'receiver': {'noise_figure_db': 3.0},
+        'antenna': {'gain_dbi': 25.0},
+    }
+    scenario_data['radio_systems'] = {
+        'A_TX': {
+            'role': 'transmitter', 'station_group_id': 'system_A',
+            'transmitter': {},
+        },
+        'FS_RX': {
+            'role': 'receiver', 'station_group_id': 'fs_network',
+            'receiver': {},
+        },
+    }
+    scenario_data['links'] = [{
+        'id': 'A-to-FS-network', 'type': 'satellite_to_ground', 'role': 'interference',
+        'transmitter_group_id': 'system_A', 'transmitter_radio_system_id': 'A_TX',
+        'receiver_group_id': 'fs_network', 'receiver_radio_system_id': 'FS_RX',
+    }]
+    scenario = AnalysisScenario.from_json(scenario_data)
+    study = StudyRecipe.from_json(study_data)
+    analyzer = RadioLinkAnalyzer(scenario, study)
+    assert analyzer.candidate_names == ['SAT-1']
+    assert len(analyzer._resolved) == 1
+    _, _, txid, rxid, tx, rx, point_idx = analyzer._resolved[0]
+    assert txid == '__group__:system_A:A_TX'
+    assert rxid == '__group__:fs_network:FS_RX'
+    assert tx['power_dbw'] == 30.0
+    assert rx['noise_figure_db'] == 3.0
+    np.testing.assert_array_equal(point_idx, [0, 1])
+    batch = next(analyzer.iter_results())
+    assert batch.received_power_dbw.shape == (1, 2, 1)
+    assert np.isfinite(batch.received_power_dbw[0, 0, 0])
+    assert np.isfinite(batch.received_power_dbw[0, 1, 0])
+
+
+def test_station_group_rejects_unknown_terrestrial_members(tmp_path):
+    path, scenario_data, _ = _write_fixture(tmp_path)
+    scenario_data['schema_version'] = 2
+    scenario_data['simulation']['trajectory'] = str(path)
+    scenario_data['station_groups'] = {
+        'bad_ground_group': {'type': 'terrestrial', 'point_ids': ['DOES_NOT_EXIST']}
+    }
+    from satellitic.analysis import ScenarioError
+    with pytest.raises(ScenarioError, match='unknown terrestrial points'):
+        AnalysisScenario.from_json(scenario_data)
+
+
+def test_itu_antenna_model_does_not_silently_fall_back_to_isotropic():
+    from satellitic.analysis.link_pipeline import _pattern, RadioLinkError
+    with pytest.raises(RadioLinkError, match='no pyitu antenna adapter'):
+        _pattern({'antenna': {'model': 'itu-r-f.1245-3', 'diameter_m': 0.6}})
+
+
+def test_global_and_individual_radio_systems_work_without_station_groups(tmp_path):
+    """Global defaults and per-station overrides do not require group membership."""
+    _, scenario_data, study_data = _write_fixture(tmp_path, dtype=np.float64)
+    scenario_data['simulation']['trajectory'] = str(tmp_path / 'mini.trj')
+    scenario_data['satellites'] = {'SAT-1': {'radio_systems': ['TX_SYS']}}
+    scenario_data['radio_defaults'] = {
+        'transmitter': {'frequency_hz': 10e9, 'bandwidth_hz': 10e6, 'power_dbw': 10.0},
+        'receiver': {'frequency_hz': 10e9, 'bandwidth_hz': 10e6, 'noise_figure_db': 7.0},
+        'antenna': {'type': 'constant', 'gain_dbi': 0.0},
+    }
+    scenario_data['stations']['TX']['transmitter'] = {'power_dbw': 30.0}
+    scenario_data['stations']['TX']['antenna'] = {'type': 'constant', 'gain_dbi': 12.0}
+    scenario_data['stations']['RX0']['receiver'] = {'noise_figure_db': 3.0}
+    scenario_data['radio_systems'] = {
+        'TX_SYS': {'role': 'transmitter', 'station_id': 'TX'},
+        'RX_SYS': {'role': 'receiver', 'station_id': 'RX0'},
+    }
+    scenario_data['links'] = [{
+        'id': 'standalone-station-link', 'type': 'satellite_to_ground',
+        'transmitter_radio_system_id': 'TX_SYS', 'receiver_radio_system_id': 'RX_SYS',
+        'ground_point_ids': ['G0'],
+    }]
+    scenario = AnalysisScenario.from_json(scenario_data)
+    assert scenario.station_groups == {}
+    assert scenario.stations['TX']['transmitter'] == {
+        'frequency_hz': 10e9, 'bandwidth_hz': 10e6, 'power_dbw': 30.0,
+    }
+    assert scenario.stations['RX0']['receiver'] == {
+        'frequency_hz': 10e9, 'bandwidth_hz': 10e6, 'noise_figure_db': 3.0,
+    }
+    assert scenario.stations['TX']['antenna']['gain_dbi'] == 12.0
+    assert scenario.radio_systems['TX_SYS']['station_id'] == 'TX'
+    assert scenario.radio_systems['RX_SYS']['station_id'] == 'RX0'
+    from satellitic.analysis import RadioLinkAnalyzer
+    analyzer = RadioLinkAnalyzer(scenario, StudyRecipe.from_json(study_data))
+    assert analyzer.candidate_names == ['SAT-1']
+    batch = next(analyzer.iter_results())
+    assert np.isfinite(batch.received_power_dbw[0, 0, 0])

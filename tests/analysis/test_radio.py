@@ -57,6 +57,7 @@ def test_pyitu_adapter_requires_valid_nonnegative_loss():
         apply_pyitu_attenuation(lambda **kw: -1, frequency_hz=1e9, elevation_deg=30)
 
 
+@pytest.mark.pyitu
 def test_pyitu_p676_and_p838_adapters_when_pyitu_available():
     pytest.importorskip('pyitu')
     from satellitic.analysis import pyitu_p676_batch, pyitu_p838_rain_specific_attenuation

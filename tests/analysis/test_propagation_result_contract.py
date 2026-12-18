@@ -4,6 +4,7 @@ import pytest
 from satellitic.analysis.study import PropagationAdapter, PropagationProfile, StudyPlanError
 
 
+@pytest.mark.pyitu
 def test_pyitu_result_contract_is_accepted_structurally():
     pyitu = pytest.importorskip('pyitu')
     from pyitu import ExceedanceCurve, PropagationResult
