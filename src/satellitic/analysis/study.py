@@ -11,6 +11,11 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 import json
 import math
+import hashlib
+import platform
+import sys
+from importlib import metadata as importlib_metadata
+from datetime import datetime, timezone
 
 
 class StudyPlanError(ValueError):
@@ -532,6 +537,9 @@ class StudyPlan:
             "study": self.study.name,
             "model_registry": self.model_registry_source,
             "protection_criteria_count": len(criteria),
+            "radio_configuration": (self.scenario.configuration_report()
+                                    if callable(getattr(self.scenario, "configuration_report", None))
+                                    else {}),
             "statistics": dict(self.study.raw.get("statistics", {}) or {}),
             "link_propagation_assignments": dict(self.link_profile_assignments),
             "propagation": self.propagation_context.manifest(),
@@ -566,9 +574,42 @@ class StudyResult:
     def write_json(self, path: str | Path) -> Path:
         target = Path(path).expanduser().resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(self.to_dict(), indent=2, default=_json_default) + "\n",
-                          encoding="utf-8")
+        target.write_text(json.dumps(self.to_dict(), indent=2, default=_json_default,
+                                     allow_nan=False) + "\n", encoding="utf-8")
         return target
+
+
+def _distribution_version(distribution: str) -> str | None:
+    try:
+        return importlib_metadata.version(distribution)
+    except importlib_metadata.PackageNotFoundError:
+        return None
+
+
+def _input_fingerprint(path: Path | None) -> dict[str, Any] | None:
+    """Describe an input file without hashing potentially huge trajectory data."""
+    if path is None:
+        return None
+    path = Path(path).expanduser().resolve()
+    if not path.exists():
+        return {"path": str(path), "exists": False}
+    stat = path.stat()
+    record = {"path": str(path), "exists": True, "size_bytes": stat.st_size,
+              "modified_utc": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()}
+    if path.suffix.lower() == ".json":
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        record["sha256"] = digest.hexdigest()
+    return record
+
+
+def _mapping_fingerprint(value: Mapping[str, Any]) -> str:
+    """Stable hash for in-memory configuration objects."""
+    rendered = json.dumps(value, sort_keys=True, separators=(",", ":"),
+                          default=_json_default, allow_nan=False).encode("utf-8")
+    return hashlib.sha256(rendered).hexdigest()
 
 
 def _json_default(value):
@@ -634,12 +675,40 @@ class RadioStudyRunner:
         )
         self.plan.propagation_context.configure_precision(analyzer.execution_dtype.name)
         analysis = analyzer.run()
+        from satellitic import __version__
+        scenario_source = self.plan.scenario.source_path
+        study_source = self.plan.study.source_path
         manifest = {
+            "schema": "satellitic.execution_manifest",
+            "schema_version": 1,
+            "created_utc": datetime.now(timezone.utc).isoformat(),
+            "software": {
+                "satellitic_version": __version__,
+                "python_version": sys.version.split()[0],
+                "platform": platform.platform(),
+                "dependencies": {
+                    name: _distribution_version(distribution)
+                    for name, distribution in (("numpy", "numpy"), ("jax", "jax"),
+                                               ("pyitu", "pyitu"))
+                },
+            },
             "scenario_name": self.plan.scenario.name,
-            "scenario_source": str(self.plan.scenario.source_path) if self.plan.scenario.source_path else None,
+            "scenario_source": str(scenario_source) if scenario_source else None,
             "study_name": self.plan.study.name,
-            "study_source": str(self.plan.study.source_path) if self.plan.study.source_path else None,
+            "study_source": str(study_source) if study_source else None,
+            "inputs": {
+                "scenario": (_input_fingerprint(scenario_source) if scenario_source else {
+                    "path": None, "sha256": _mapping_fingerprint(self.plan.scenario.raw)}),
+                "study": (_input_fingerprint(study_source) if study_source else {
+                    "path": None, "sha256": _mapping_fingerprint(self.plan.study.raw)}),
+                "trajectory": _input_fingerprint(self.plan.scenario.trajectory_path),
+                "trajectory_metadata": _input_fingerprint(self.plan.scenario.metadata_path),
+                "trajectory_ledger": _input_fingerprint(self.plan.scenario.ledger_path),
+            },
+            "configuration_provenance": dict(
+                getattr(self.plan.scenario, "configuration_provenance", {}) or {}),
             "study_plan": self.plan.preflight_report(),
+            "propagation_context": self.plan.propagation_context.manifest(),
             "radio_pipeline_preflight": analyzer.preflight_report(),
         }
         return StudyResult(str(analysis.get("status", "complete")), analysis, manifest)

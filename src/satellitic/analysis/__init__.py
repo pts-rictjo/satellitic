@@ -40,6 +40,7 @@ from .radio import (
 __all__ = [
     'AnalysisScenario', 'StudyRecipe', 'ScenarioError',
     'TrajectorySource', 'TrajectoryBatch', 'TrajectoryError',
+    'analyze_trajectory', 'write_trajectory_diagnostics_report',
     'TrajectoryFrameAdapter', 'FrameDescription', 'FrameAdapterError',
     'EarthOrientationError', 'Iau2006EarthOrientationProvider', 'StationGeometry',
     'station_geometry_wgs84', 'itrf_los_to_az_el',
@@ -70,3 +71,13 @@ __all__ = [
     'ground_link_geometry', 'satellite_ground_geometry', 'inertial_to_body_fixed',
     'apply_ngso_gso_avoidance',
 ]
+
+
+def __getattr__(name):
+    """Load trajectory diagnostics lazily so their module CLI stays clean."""
+    if name in {"analyze_trajectory", "write_trajectory_diagnostics_report"}:
+        from . import trajectory_diagnostics
+        if name == "analyze_trajectory":
+            return trajectory_diagnostics.analyze_trajectory
+        return trajectory_diagnostics.write_report
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

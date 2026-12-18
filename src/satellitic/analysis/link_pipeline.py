@@ -70,6 +70,13 @@ def _pattern(station: dict, scenario=None) -> dict:
             raise RadioLinkError(f'Unknown antenna_id {antenna_id!r}')
         definition = scenario.antennas[antenna_id]
         return definition.get('pattern', definition)
+    if 'model' in ant:
+        raise RadioLinkError(
+            f"ITU antenna model {ant['model']!r} is declared but no pyitu antenna adapter "
+            "is registered in this RadioLinkAnalyzer version; refusing isotropic fallback"
+        )
+    if ant.get('type') not in (None, 'isotropic', 'constant', 'grid') and ant:
+        raise RadioLinkError(f"Unsupported antenna pattern type {ant.get('type')!r}")
     return ant.get('pattern', ant if ant.get('type') in {'isotropic', 'constant', 'grid'} else {'type': 'isotropic'})
 
 
@@ -220,11 +227,18 @@ class RadioLinkAnalyzer:
             role = str(link.get('role', 'interference')).casefold()
             if role not in ('interference', 'wanted'):
                 raise RadioLinkError(f'links[{li}]: role must be interference or wanted')
-            group = link.get('satellite_group', scenario.selected_satellite_group)
+            group = link.get('transmitter_group_id', link.get('satellite_group', scenario.selected_satellite_group))
             if group:
-                if group not in scenario.satellite_groups:
-                    raise RadioLinkError(f'links[{li}]: unknown satellite_group {group!r}')
-                indices = self.trajectory.resolve_satellite_group(scenario.satellite_groups[group])
+                if group in scenario.station_groups:
+                    group_def = scenario.station_groups[group]
+                    if group_def.get('type') != 'satellite':
+                        raise RadioLinkError(f'links[{li}]: transmitter group {group!r} is not a satellite group')
+                    selector = {'selection': group_def.get('selection', {})}
+                elif group in scenario.satellite_groups:
+                    selector = scenario.satellite_groups[group]
+                else:
+                    raise RadioLinkError(f'links[{li}]: unknown satellite/transmitter group {group!r}')
+                indices = self.trajectory.resolve_satellite_group(selector)
             else:
                 indices = self.trajectory.selected_satellite_indices(scenario.primary_body, scenario.satellite_ids)
             if indices.size == 0:
@@ -236,12 +250,29 @@ class RadioLinkAnalyzer:
                 if not isinstance(system, dict) or system.get('role') != 'transmitter':
                     raise RadioLinkError(f'links[{li}]: unknown or non-transmitter radio system {tx_system_id!r}')
                 txid = str(system.get('station_id', ''))
-                # A radio-system link only includes satellites declaring that system.
-                indices = np.asarray([i for i in indices
-                    if str(tx_system_id) in scenario.satellite_configs.get(
-                        str(self.trajectory.particles[int(i)].get('name', self.trajectory.particles[int(i)].get('id', ''))), {}).get('radio_systems', [])], dtype=np.int64)
-                if indices.size == 0:
-                    raise RadioLinkError(f'links[{li}]: no selected satellites declare radio system {tx_system_id!r}')
+                system_group = system.get('station_group_id', system.get('group_id'))
+                if system_group is not None:
+                    if group is None or str(group) != str(system_group):
+                        raise RadioLinkError(f'links[{li}]: transmitter radio system {tx_system_id!r} belongs to group {system_group!r}; set transmitter_group_id accordingly')
+                    # Group-level radio configuration applies to every member;
+                    # no per-particle radio_systems list is required.
+                else:
+                    # A standalone radio system is attached to one physical
+                    # satellite via station_id; legacy per-satellite declarations
+                    # continue to use the radio_systems membership list.
+                    physical_station_ids = system.get('satellite_ids', system.get('satellite_id'))
+                    if physical_station_ids is not None:
+                        if isinstance(physical_station_ids, str):
+                            physical_station_ids = [physical_station_ids]
+                        physical_station_ids = set(map(str, physical_station_ids))
+                        indices = np.asarray([i for i in indices
+                            if str(self.trajectory.particles[int(i)].get('name', self.trajectory.particles[int(i)].get('id', ''))) in physical_station_ids], dtype=np.int64)
+                    else:
+                        indices = np.asarray([i for i in indices
+                            if str(tx_system_id) in scenario.satellite_configs.get(
+                                str(self.trajectory.particles[int(i)].get('name', self.trajectory.particles[int(i)].get('id', ''))), {}).get('radio_systems', [])], dtype=np.int64)
+                    if indices.size == 0:
+                        raise RadioLinkError(f'links[{li}]: no selected satellites are assigned to radio system {tx_system_id!r}')
             else:
                 txid = str(link.get('transmitter_station_id', ''))
             if rx_system_id is not None:
@@ -249,6 +280,9 @@ class RadioLinkAnalyzer:
                 if not isinstance(system, dict) or system.get('role') != 'receiver':
                     raise RadioLinkError(f'links[{li}]: unknown or non-receiver radio system {rx_system_id!r}')
                 rxid = str(system.get('station_id', ''))
+                system_group = system.get('station_group_id', system.get('group_id'))
+                if system_group is not None and link.get('receiver_group_id') is not None and str(link['receiver_group_id']) != str(system_group):
+                    raise RadioLinkError(f'links[{li}]: receiver radio system {rx_system_id!r} belongs to group {system_group!r}; receiver_group_id does not match')
             else:
                 rxid = str(link.get('receiver_station_id', ''))
             if txid not in scenario.stations or rxid not in scenario.stations:
@@ -261,6 +295,15 @@ class RadioLinkAnalyzer:
                 if float(props.get('frequency_hz', 0)) <= 0 or float(props.get('bandwidth_hz', 0)) <= 0:
                     raise RadioLinkError(f'links[{li}]: {label} frequency_hz and bandwidth_hz must be positive')
             point_ids = link.get('ground_point_ids')
+            receiver_group_id = link.get('receiver_group_id')
+            if receiver_group_id is None and rx_system_id is not None:
+                receiver_group_id = scenario.radio_systems[str(rx_system_id)].get('station_group_id',
+                                                                                   scenario.radio_systems[str(rx_system_id)].get('group_id'))
+            if point_ids is None and receiver_group_id is not None:
+                group_def = scenario.station_groups.get(str(receiver_group_id))
+                if not isinstance(group_def, dict) or group_def.get('type') != 'terrestrial':
+                    raise RadioLinkError(f'links[{li}]: receiver_group_id {receiver_group_id!r} is not a terrestrial group')
+                point_ids = group_def.get('point_ids', [])
             if point_ids is None:
                 point_ids = [p.id for p in scenario.ground_points if rxid in p.receiver_station_ids]
             point_ids = set(map(str, point_ids))
@@ -364,8 +407,10 @@ class RadioLinkAnalyzer:
             for column, global_index in enumerate(indices):
                 particle = self.trajectory.particles[int(global_index)]
                 satellite_name = str(particle.get('name', particle.get('id', '')))
+                tx_system = scenario.radio_systems.get(str(link.get('transmitter_radio_system_id')), {})
+                group_system = tx_system.get('station_group_id', tx_system.get('group_id')) if isinstance(tx_system, dict) else None
                 assigned = scenario.satellite_station_assignments.get(satellite_name)
-                if assigned is not None and txid not in assigned:
+                if group_system is None and assigned is not None and txid not in assigned:
                     assigned_mask[column] = False
             self._assigned_mask_by_link[link_key] = assigned_mask
             link_id = str(link.get('id', f'link_{link_number}'))

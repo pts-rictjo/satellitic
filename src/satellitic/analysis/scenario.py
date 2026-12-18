@@ -21,6 +21,52 @@ def _number(x, path):
         raise ScenarioError(f'{path} must be a finite number')
     return float(x)
 
+
+def _deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a deterministic recursive mapping merge; override wins."""
+    result = dict(base)
+    for key, value in override.items():
+        if isinstance(value, Mapping) and isinstance(result.get(key), Mapping):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+def _merge_with_provenance(layers):
+    """Merge (source_label, mapping) layers and track the source of each leaf.
+
+    Explicit null is rejected for inherited radio settings: omission means
+    inherit, while null is too ambiguous to mean either inherit or clear.
+    """
+    merged: dict[str, Any] = {}
+    provenance: dict[str, dict[str, str]] = {}
+
+    def apply(target, incoming, prefix, source):
+        for key, value in incoming.items():
+            path = f"{prefix}.{key}" if prefix else str(key)
+            if value is None:
+                raise ScenarioError(
+                    f"{path} is explicitly null; omit it to inherit a value, or provide a concrete value"
+                )
+            if isinstance(value, Mapping):
+                current = target.get(key)
+                if current is None or not isinstance(current, dict):
+                    current = {}
+                    target[key] = current
+                apply(current, value, path, source)
+            else:
+                target[key] = value
+                provenance[path] = source
+
+    for source, mapping in layers:
+        if mapping is None:
+            continue
+        if not isinstance(mapping, Mapping):
+            raise ScenarioError(f"{source} must be an object")
+        apply(merged, mapping, "", source)
+    return merged, provenance
+
 @dataclass(frozen=True)
 class GroundPoint:
     id: str
@@ -66,6 +112,8 @@ class AnalysisScenario:
     links: tuple[dict[str, Any], ...] = ()
     study_config: dict[str, Any] = field(default_factory=dict)
     satellite_configs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    station_groups: dict[str, dict[str, Any]] = field(default_factory=dict)
+    configuration_provenance: dict[str, dict[str, str]] = field(default_factory=dict)
 
     @classmethod
     def from_json(cls, source, *, planet_definition=None):
@@ -133,6 +181,42 @@ class AnalysisScenario:
                 raise ScenarioError('satellite group IDs cannot be empty')
             if not isinstance(group.get('selection', {}), dict):
                 raise ScenarioError(f'satellite_groups.{gid}.selection must be an object')
+        # General station groups unify trajectory-backed satellite populations and
+        # user-defined terrestrial point collections. Legacy satellite_groups
+        # remain supported and are exposed through this namespace when needed.
+        station_groups_raw = raw.get('station_groups', {})
+        if station_groups_raw and raw.get('schema_version') != 2:
+            raise ScenarioError('station_groups requires scenario schema_version=2')
+        if isinstance(station_groups_raw, list):
+            station_groups = {str(g.get('id', '')).strip(): dict(g) for g in station_groups_raw
+                              if isinstance(g, dict)}
+            if len(station_groups) != len(station_groups_raw) or '' in station_groups:
+                raise ScenarioError('station_groups entries require unique non-empty id values')
+        elif isinstance(station_groups_raw, dict):
+            station_groups = {str(k): dict(v) for k, v in station_groups_raw.items()
+                              if isinstance(v, dict)}
+            if len(station_groups) != len(station_groups_raw):
+                raise ScenarioError('station_groups must be an object or array')
+        else:
+            raise ScenarioError('station_groups must be an object or array')
+        for gid, group in station_groups.items():
+            if not gid:
+                raise ScenarioError('station group IDs cannot be empty')
+            kind = str(group.get('type', group.get('kind', ''))).casefold()
+            if kind not in ('satellite', 'terrestrial', 'ground', 'ground_station'):
+                raise ScenarioError(f'station_groups.{gid}.type must be satellite or terrestrial')
+            if kind == 'satellite' and not isinstance(group.get('selection', {}), dict):
+                raise ScenarioError(f'station_groups.{gid}.selection must be an object')
+            if kind in ('terrestrial', 'ground', 'ground_station'):
+                members = group.get('point_ids', group.get('members', []))
+                if not isinstance(members, list) or not members or any(not isinstance(x, str) for x in members):
+                    raise ScenarioError(f'station_groups.{gid}.point_ids must be a non-empty array of point IDs')
+                group['type'] = 'terrestrial'
+                group['point_ids'] = list(dict.fromkeys(members))
+            else:
+                group['type'] = 'satellite'
+                # Reuse the mature trajectory selector contract.
+                groups.setdefault(gid, {'id': gid, 'selection': dict(group.get('selection', {}))})
         terrestrial_raw = raw.get('terrestrial_points', raw.get('ground_points', []))
         if not isinstance(terrestrial_raw, list):
             raise ScenarioError('terrestrial_points must be an array')
@@ -171,6 +255,11 @@ class AnalysisScenario:
             unknown = set(map(str, override['station_ids'])) - set(stations)
             if unknown: raise ScenarioError(f'pointing_overrides[{oi}] unknown station IDs {sorted(unknown)}')
         point_ids = {p.id for p in points}
+        for gid, group in station_groups.items():
+            if group.get('type') == 'terrestrial':
+                unknown = set(group.get('point_ids', [])) - point_ids
+                if unknown:
+                    raise ScenarioError(f'station_groups.{gid} references unknown terrestrial points {sorted(unknown)}')
         for sat, ids in allowed.items():
             unknown = set(ids) - point_ids
             if unknown: raise ScenarioError(f'{sat}: unknown allowed ground points {sorted(unknown)}')
@@ -181,6 +270,119 @@ class AnalysisScenario:
             return value
 
         radio_systems = _object_section('radio_systems')
+        radio_defaults = _object_section('radio_defaults')
+        # Radio systems may be attached to a whole station group or to one
+        # physical station. Groups are optional: standalone radio systems use
+        # station_id and inherit global defaults directly.
+        group_point_receivers: dict[str, list[str]] = {}
+        configuration_provenance: dict[str, dict[str, str]] = {}
+        for system_id, system in radio_systems.items():
+            if not isinstance(system, dict):
+                raise ScenarioError(f'radio_systems.{system_id} must be an object')
+            group_id = system.get('station_group_id', system.get('group_id'))
+            station_id = system.get('station_id')
+            if group_id is not None:
+                group_id = str(group_id)
+                if group_id not in station_groups:
+                    raise ScenarioError(f'radio_systems.{system_id} references unknown station group {group_id!r}')
+                group = station_groups[group_id]
+            else:
+                group = None
+                # Role-only declarations are retained as legacy metadata. They
+                # are not executable radio systems until attached to a station.
+                if station_id is None or not str(station_id).strip():
+                    continue
+                station_id = str(station_id)
+            role = str(system.get('role', '')).casefold()
+            if role not in ('transmitter', 'receiver'):
+                raise ScenarioError(f'radio_systems.{system_id}.role must be transmitter or receiver')
+            expected_kind = 'satellite' if role == 'transmitter' else 'terrestrial'
+            if group is not None and group['type'] != expected_kind:
+                raise ScenarioError(f'radio_systems.{system_id}: {role} requires a {expected_kind} station group')
+            virtual_id = (f'__group__:{group_id}:{system_id}' if group is not None else station_id)
+            system['station_id'] = virtual_id
+            station_record = dict(stations.get(virtual_id, {}))
+            station_level_payload = station_record.get(role, {})
+            if not isinstance(station_level_payload, dict):
+                raise ScenarioError(f'stations.{virtual_id}.{role} must be an object')
+            station_level_antenna = station_record.get('antenna', {})
+            if not isinstance(station_level_antenna, dict):
+                raise ScenarioError(f'stations.{virtual_id}.antenna must be an object')
+            station_record.update({'type': 'spaceborne' if role == 'transmitter' else 'terrestrial',
+                                   'role': role})
+            payload_key = role
+            payload = system.get(payload_key)
+            if not isinstance(payload, dict):
+                reserved = {'role', 'station_group_id', 'group_id', 'station_id', 'point_ids',
+                            'satellite_id', 'satellite_ids', 'antenna', 'antenna_id', 'description'}
+                payload = {k: v for k, v in system.items() if k not in reserved}
+            group_defaults = (group or {}).get('radio_defaults', (group or {}).get('defaults', {}))
+            if group_defaults and not isinstance(group_defaults, dict):
+                raise ScenarioError(f'station_groups.{group_id}.radio_defaults must be an object')
+            if role in radio_defaults and not isinstance(radio_defaults[role], dict):
+                raise ScenarioError(f'radio_defaults.{role} must be an object (null is not an inheritance instruction)')
+            global_role_defaults = radio_defaults.get(role, {})
+            if group is not None and 'radio_defaults' in group and not isinstance(group['radio_defaults'], dict):
+                raise ScenarioError(f'station_groups.{group_id}.radio_defaults must be an object')
+            if group is not None and 'defaults' in group and not isinstance(group['defaults'], dict):
+                raise ScenarioError(f'station_groups.{group_id}.defaults must be an object')
+            group_role_defaults = group_defaults.get(role, {}) if isinstance(group_defaults, dict) else {}
+            if isinstance(group_defaults, dict) and role in group_defaults and not isinstance(group_role_defaults, dict):
+                raise ScenarioError(f'station_groups.{group_id}.radio_defaults.{role} must be an object')
+            if payload_key in system and system[payload_key] is None:
+                raise ScenarioError(f'radio_systems.{system_id}.{payload_key} cannot be null; omit it to inherit')
+            resolved_payload, payload_provenance = _merge_with_provenance((
+                ("global.radio_defaults." + role, global_role_defaults),
+                ((f"station_groups.{group_id}.radio_defaults.{role}") if group_id is not None
+                 else "station_group.none", group_role_defaults),
+                (f"stations.{virtual_id}.{role}", station_level_payload),
+                (f"radio_systems.{system_id}.{role}", payload),
+            ))
+            station_record[payload_key] = dict(resolved_payload)
+            if 'antenna' in radio_defaults and not isinstance(radio_defaults['antenna'], dict):
+                raise ScenarioError('radio_defaults.antenna must be an object')
+            global_antenna_defaults = radio_defaults.get('antenna', {})
+            group_antenna_defaults = group_defaults.get('antenna', {}) if isinstance(group_defaults, dict) else {}
+            if isinstance(group_defaults, dict) and 'antenna' in group_defaults and not isinstance(group_antenna_defaults, dict):
+                raise ScenarioError(f'station_groups.{group_id}.radio_defaults.antenna must be an object')
+            antenna_override = system.get('antenna', {})
+            if 'antenna' in system and not isinstance(antenna_override, dict):
+                raise ScenarioError(f'radio_systems.{system_id}.antenna must be an object; omit it to inherit')
+            merged_antenna, antenna_provenance = _merge_with_provenance((
+                ("global.radio_defaults.antenna", global_antenna_defaults),
+                ((f"station_groups.{group_id}.radio_defaults.antenna") if group_id is not None
+                 else "station_group.none", group_antenna_defaults),
+                (f"stations.{virtual_id}.antenna", station_level_antenna),
+                (f"radio_systems.{system_id}.antenna", antenna_override),
+            ))
+            configuration_provenance[system_id] = {
+                **{f"{role}.{key}": value for key, value in payload_provenance.items()},
+                **{f"antenna.{key}": value for key, value in antenna_provenance.items()},
+            }
+            if merged_antenna:
+                station_record['antenna'] = merged_antenna
+            elif 'antenna_id' in system:
+                station_record['antenna'] = {'antenna_id': system['antenna_id']}
+                configuration_provenance[system_id]['antenna.antenna_id'] = (
+                    f'radio_systems.{system_id}.antenna_id')
+            stations[virtual_id] = station_record
+            if role == 'receiver':
+                if group is not None:
+                    member_point_ids = group['point_ids']
+                else:
+                    member_point_ids = system.get('point_ids', [])
+                    if not isinstance(member_point_ids, list) or not member_point_ids:
+                        # A single receiver can also be attached through the
+                        # existing terrestrial_points.receiver_station_ids field.
+                        member_point_ids = [p.id for p in points if virtual_id in p.receiver_station_ids]
+                for point_id in member_point_ids:
+                    if point_id not in point_ids:
+                        raise ScenarioError(f'radio_systems.{system_id} references unknown terrestrial point {point_id!r}')
+                    group_point_receivers.setdefault(point_id, []).append(virtual_id)
+        if group_point_receivers:
+            points = [GroundPoint(p.id, p.longitude_deg, p.latitude_deg, p.height_m,
+                                  tuple(dict.fromkeys((*p.receiver_station_ids, *group_point_receivers.get(p.id, [])))),
+                                  p.allowed) for p in points]
         satellite_configs = _object_section('satellites')
         for sat_id, sat_config in satellite_configs.items():
             if not isinstance(sat_config, dict):
@@ -206,7 +408,24 @@ class AnalysisScenario:
                    tuple(points), stations, assignments, allowed, pointing_overrides,
                    groups, selected_group, tuple(dict(x) for x in terrestrial_raw),
                    radio_systems, antennas, propagation, clutter, monte_carlo,
-                   tuple(protection), tuple(links), study_config, satellite_configs)
+                   tuple(protection), tuple(links), study_config, satellite_configs, station_groups,
+                   configuration_provenance)
+
+    def configuration_report(self) -> dict[str, Any]:
+        """Return resolved radio settings alongside leaf-level provenance."""
+        report = {}
+        for system_id, system in self.radio_systems.items():
+            station_id = str(system.get('station_id', ''))
+            station = self.stations.get(station_id, {})
+            role = str(system.get('role', '')).casefold()
+            report[system_id] = {
+                "station_id": station_id,
+                "role": role,
+                "radio": dict(station.get(role, {}) or {}),
+                "antenna": dict(station.get('antenna', {}) or {}),
+                "provenance": dict(self.configuration_provenance.get(system_id, {})),
+            }
+        return report
 
     def effective_pointing(self, station_id: str, study=None):
         """Resolve base pointing, then scenario override, then study override."""

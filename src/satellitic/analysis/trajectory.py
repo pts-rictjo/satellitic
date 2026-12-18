@@ -342,8 +342,8 @@ class TrajectorySource:
         """Resolve a declarative satellite-group selector against sidecars.
 
         Supported selectors: parent, ids, types, type_ids, include, exclude,
-        ``where`` (exact equality against merged particle-record fields), and
-        ``name_contains`` (case-insensitive literal substring or list of tags).
+        ``where`` (exact equality against merged particle-record fields),
+        ``name_contains`` (case-insensitive substring), and ``name_prefix``.
         Parent membership comes from the ledger interaction topology.
         """
         if not isinstance(group, dict):
@@ -394,6 +394,13 @@ class TrajectorySource:
             raise TrajectoryError('Satellite group selection.where must be an object')
         for key, expected in where.items():
             candidates &= {i for i, p in enumerate(self.particles) if p.get(key) == expected}
+        name_prefix = selection.get('name_prefix')
+        if name_prefix is not None:
+            if not isinstance(name_prefix, str) or not name_prefix:
+                raise TrajectoryError('Satellite group selection.name_prefix must be a non-empty string')
+            prefix = name_prefix.casefold()
+            candidates &= {i for i, particle in enumerate(self.particles)
+                           if str(particle.get('name', particle.get('id', ''))).casefold().startswith(prefix)}
         name_tags = selection.get('name_contains')
         if name_tags is not None:
             if isinstance(name_tags, str):
@@ -426,6 +433,9 @@ class TrajectorySource:
                            if self._particle_type_id(i) in wanted_ids}
         for key, expected in where.items():
             candidates &= {i for i, p in enumerate(self.particles) if p.get(key) == expected}
+        if name_prefix is not None:
+            candidates &= {i for i, particle in enumerate(self.particles)
+                           if str(particle.get('name', particle.get('id', ''))).casefold().startswith(prefix)}
         if name_tags is not None:
             candidates &= {i for i, particle in enumerate(self.particles)
                            if any(tag in str(particle.get('name', '')).casefold() for tag in tags)}
