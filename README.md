@@ -20,6 +20,22 @@ pip install satellitic
 pip install "satellitic[external]"
 ```
 
+## Command-line interface
+
+The unified CLI provides simulation, scenario-driven radio analysis, trajectory diagnostics and validation:
+
+```bash
+satellitic --help
+satellitic simulate run simulation.json
+satellitic analyze preflight scenario.json study.json
+satellitic analyze run scenario.json study.json
+satellitic trajectory inspect run.trjx
+satellitic trajectory stats run.trjx
+satellitic validate list
+```
+
+Radio studies use separate scenario and study JSON files. Run `satellitic analyze preflight` before execution to validate the configuration and pipeline readiness. See [docs/CLI.md](docs/CLI.md) for the full command reference. The same interface is available with `python -m satellitic`.
+
 ## Example: Externally interfaced implementations
 In order to create a similar image as this:
 ![text](https://raw.githubusercontent.com/pts-rictjo/satellitic/674bec3d24d930ecb37ec6bdce9e4cd7c238a03e/examples/cofreq_heatmap.png)
