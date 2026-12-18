@@ -86,6 +86,7 @@ def test_rotating_frame_is_applied_before_ray_coordinates():
     np.testing.assert_allclose(rays.longitude_deg, 0.0, atol=1e-10)
 
 
+@pytest.mark.pyitu
 def test_pyitu_provider_samples_preloaded_field():
     pyitu = pytest.importorskip("pyitu")
     from pyitu.atmosphere import AtmosphereMetadata, AtmosphericField
@@ -112,6 +113,7 @@ def test_pyitu_provider_samples_preloaded_field():
     assert np.all(rays["segment_length_km"] > 0)
 
 
+@pytest.mark.pyitu
 def test_pyitu_provider_rejects_top_above_prepared_field_coverage():
     pytest.importorskip("pyitu")
     from pyitu.atmosphere import AtmosphereMetadata, AtmosphericField
@@ -132,6 +134,7 @@ def test_pyitu_provider_rejects_top_above_prepared_field_coverage():
         )
 
 
+@pytest.mark.pyitu
 def test_pyitu_p676_adapter_executes_geometry_to_path_integration():
     pytest.importorskip("pyitu")
     from pyitu.atmosphere import AtmosphereMetadata, AtmosphericField
@@ -193,6 +196,7 @@ def test_downward_ray_is_not_integrated_through_the_body():
     assert rays.path_length_km[0, 0] == 0.0
 
 
+@pytest.mark.pyitu
 def test_region_manager_plans_antimeridian_as_two_tiles():
     pytest.importorskip("pyitu")
     from satellitic.analysis import AtmosphereRegionManager
@@ -213,6 +217,7 @@ def test_region_manager_plans_antimeridian_as_two_tiles():
         manager._longitude_regions(np.array([-150.0, 0.0, 150.0]))
 
 
+@pytest.mark.pyitu
 def test_region_manager_and_provider_load_a_local_tile():
     pytest.importorskip("pyitu")
     from pyitu.atmosphere import AtmosphereMetadata, AtmosphericField
@@ -249,6 +254,7 @@ def test_region_manager_and_provider_load_a_local_tile():
     assert len(manager._tiles) == 1
 
 
+@pytest.mark.pyitu
 def test_p676_segment_convergence_reports_successive_differences():
     pytest.importorskip("pyitu")
     from pyitu.atmosphere import AtmosphereMetadata, AtmosphericField
@@ -277,6 +283,7 @@ def test_p676_segment_convergence_reports_successive_differences():
     assert not relative_strict.converged
 
 
+@pytest.mark.pyitu
 def test_region_manager_samples_real_ray_crossing_antimeridian():
     pytest.importorskip("pyitu")
     from pyitu.atmosphere import AtmosphereMetadata, AtmosphericField
@@ -325,6 +332,7 @@ def test_region_manager_samples_real_ray_crossing_antimeridian():
     assert len(manager._tiles) == 2
 
 
+@pytest.mark.pyitu
 def test_provider_coverage_failure_includes_pyitu_corner_diagnostics():
     pytest.importorskip("pyitu")
     from pyitu.atmosphere import AtmosphereMetadata, AtmosphericField
@@ -351,6 +359,7 @@ def test_provider_coverage_failure_includes_pyitu_corner_diagnostics():
     assert len(details[0]["corners"]) == 4
 
 
+@pytest.mark.pyitu
 def test_provider_opt_in_lower_boundary_extension_reports_per_column():
     pytest.importorskip("pyitu")
     from pyitu.atmosphere import AtmosphereMetadata, AtmosphericField
@@ -385,6 +394,7 @@ def test_provider_opt_in_lower_boundary_extension_reports_per_column():
     assert provider.extension_reports[0]["segment_count"] == 4
 
 
+@pytest.mark.pyitu
 def test_provider_lower_boundary_extension_rejects_excessive_gap():
     pytest.importorskip("pyitu")
     from pyitu.atmosphere import AtmosphereMetadata, AtmosphericField
@@ -406,6 +416,7 @@ def test_provider_lower_boundary_extension_rejects_excessive_gap():
         provider(profile=None, context=None, geometry=geometry((R_EARTH + 500_000.0, 0.0, 0.0)))
 
 
+@pytest.mark.pyitu
 def test_region_manager_common_top_uses_jointly_valid_atmospheric_levels():
     pytest.importorskip("pyitu")
     from pyitu.atmosphere import AtmosphereMetadata, AtmosphericField

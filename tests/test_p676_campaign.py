@@ -64,6 +64,7 @@ def _homogeneous_field():
         AtmosphereMetadata("homogeneous-test", "synthetic horizontally uniform field", "test", None))
 
 
+@pytest.mark.pyitu
 def test_homogeneous_field_is_azimuth_invariant():
     field = _homogeneous_field()
     result = run_homogeneous_azimuth_invariance_check(
@@ -75,6 +76,7 @@ def test_homogeneous_field_is_azimuth_invariant():
     assert result["max_azimuth_spread_db"] < 1e-7
 
 
+@pytest.mark.pyitu
 def test_campaign_runner_writes_a_machine_readable_report(tmp_path):
     pytest.importorskip("pyitu")
     from pyitu.atmosphere import AtmosphereMetadata, AtmosphericField
@@ -142,6 +144,7 @@ def test_campaign_runner_writes_a_machine_readable_report(tmp_path):
     assert modes["comparison"]["max_abs_difference_db"] == pytest.approx(0.0, abs=1e-10)
 
 
+@pytest.mark.pyitu
 def test_standard_profile_reference_suite_builds_representative_p835_cases(monkeypatch):
     pytest.importorskip("pyitu")
     import satellitic.analysis.p676_campaign as campaign
@@ -155,6 +158,7 @@ def test_standard_profile_reference_suite_builds_representative_p835_cases(monke
     assert report["all_passed"] is True
 
 
+@pytest.mark.pyitu
 def test_lower_boundary_sensitivity_identifies_strict_gap_and_extended_samples():
     pytest.importorskip("pyitu")
     from pyitu.atmosphere import AtmosphereMetadata, AtmosphericField

@@ -28,6 +28,7 @@ class Study:
             self.raw = {"propagation": {}}
 
 
+@pytest.mark.pyitu
 def test_study_plan_resolves_pyitu_registry_and_link_profile():
     pytest.importorskip("pyitu")
     study = Study(raw={
@@ -100,6 +101,7 @@ def test_radio_study_runner_compiles_before_execution():
     assert runner.plan.preflight_report()["unassigned_links"] == ["ngso_fs"]
 
 
+@pytest.mark.pyitu
 def test_pyitu_p676_batch_adapter_numpy_path():
     pytest.importorskip("pyitu")
     from satellitic.analysis.study import PropagationProfile
@@ -122,6 +124,7 @@ def test_pyitu_p676_batch_adapter_numpy_path():
     assert np.all(np.asarray(result.diagnostics["path_length_km"]) == 1.0)
 
 
+@pytest.mark.pyitu
 def test_pyitu_p676_batch_adapter_jax_path():
     pytest.importorskip("jax")
     pytest.importorskip("pyitu")
@@ -157,8 +160,8 @@ def test_statistical_profile_is_described_but_not_misused_as_frame_fading():
         runner.run()  # must fail before attempting trajectory I/O
 
 
+@pytest.mark.pyitu
 def test_auto_precision_is_resolved_after_trajectory_precision_is_known():
-    pytest.importorskip("pyitu")
     from satellitic.analysis.study import PropagationContext, PropagationProfile
     context = PropagationContext(
         {"gas": PropagationProfile("gas", "custom.gas", backend="jax")},
@@ -171,6 +174,7 @@ def test_auto_precision_is_resolved_after_trajectory_precision_is_known():
     assert context._jax_precision_configured is True
 
 
+@pytest.mark.pyitu
 def test_pyitu_p676_adapter_batches_spectral_frequencies_with_one_ray_sample():
     pytest.importorskip('pyitu')
     from satellitic.analysis.study import (
@@ -223,6 +227,7 @@ def test_pyitu_p676_adapter_batches_spectral_frequencies_with_one_ray_sample():
     np.testing.assert_allclose(jax_results[1].attenuation_db, results[1].attenuation_db, rtol=2e-5)
 
 
+@pytest.mark.pyitu
 def test_pyitu_p619_gaseous_adapter_scalar_and_spectrum(tmp_path):
     import numpy as np
     from pyitu.p835 import atmosphere_environment, water_vapour_density
@@ -256,6 +261,7 @@ def test_pyitu_p619_gaseous_adapter_scalar_and_spectrum(tmp_path):
     assert spectrum[0].components_db["gaseous"].shape == (2, 2)
 
 
+@pytest.mark.pyitu
 def test_pyitu_terrain_diffraction_adapter_delta_bullington_contract_and_spectrum():
     import numpy as np
     from satellitic.analysis import (PropagationProfile, PropagationContext,
@@ -287,6 +293,7 @@ def test_pyitu_terrain_diffraction_adapter_delta_bullington_contract_and_spectru
     assert all(np.isfinite(float(r.attenuation_db)) for r in spectrum)
 
 
+@pytest.mark.pyitu
 def test_pyitu_terrain_diffraction_adapter_negative_elevation_is_explicit():
     import numpy as np
     import pytest
@@ -319,3 +326,44 @@ def test_pyitu_terrain_diffraction_adapter_negative_elevation_is_explicit():
     result = context.adapters["slant"](frequency_hz=20e9)
     assert result.terrain_diffraction["contract_version"] == "1.0"
     assert result.terrain_diffraction["geometry"]["apparent_elevation_deg"] == -0.5
+
+
+def test_study_result_rejects_non_finite_json_values(tmp_path):
+    result = StudyResult("complete", {"metric": float("nan")}, {})
+    with pytest.raises(ValueError, match="Out of range float values"):
+        result.write_json(tmp_path / "invalid.json")
+
+
+def test_execution_manifest_records_configuration_and_input_fingerprints(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import satellitic.analysis.link_pipeline as pipeline
+
+    trajectory = tmp_path / "run.trjx"
+    trajectory.write_bytes(b"trajectory-data")
+    scenario = SimpleNamespace(
+        name="manifest-scenario", source_path=None, raw={"scenario": {"name": "manifest-scenario"}},
+        trajectory_path=trajectory, metadata_path=tmp_path / "run.meta.json",
+        ledger_path=tmp_path / "run.ledger.json", links=(),
+        configuration_provenance={"TX": {"transmitter.power_dbw": "global.radio_defaults.transmitter"}},
+    )
+    study = Study(raw={"propagation": {}})
+
+    class FakeAnalyzer:
+        execution_dtype = np.dtype("float64")
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def preflight_report(self):
+            return {"ready": True}
+
+        def run(self):
+            return {"status": "complete", "frames": 3}
+
+    monkeypatch.setattr(pipeline, "RadioLinkAnalyzer", FakeAnalyzer)
+    result = RadioStudyRunner(scenario, study).run()
+    manifest = result.manifest
+    assert manifest["schema"] == "satellitic.execution_manifest"
+    assert manifest["inputs"]["trajectory"]["size_bytes"] == len(b"trajectory-data")
+    assert len(manifest["inputs"]["scenario"]["sha256"]) == 64
+    assert manifest["configuration_provenance"]["TX"]["transmitter.power_dbw"] == "global.radio_defaults.transmitter"
